@@ -1393,6 +1393,35 @@ def recent_command(
                 out_console.print(f"      [green]→ suggested for {title}[/green]")
 
 
+@app.command("board")
+def board_command(
+    relayout: bool = typer.Option(
+        False, "--relayout", help="Recompute every position (cards a person placed stay put)"
+    ),
+    json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON"),
+) -> None:
+    """Board layout for the board app: theme regions and capture cards with stable positions."""
+    from edward.services.board import board_payload, ensure_layout
+
+    try:
+        db, _ = get_services()
+        with db.transaction() as conn:
+            layout = ensure_layout(conn, relayout=relayout)
+        with db.connection() as conn:
+            payload = board_payload(conn)
+    except (typer.Exit, SystemExit):
+        raise
+    except Exception as e:
+        handle_error(f"Board layout failed: {e}", exit_code=3, as_json=json_mode)
+    payload["layout"] = layout
+    if json_mode:
+        output_json_payload(payload)
+    out_console.print(
+        f"[bold]Board:[/bold] {len(payload['cards'])} cards in {len(payload['regions'])} regions "
+        f"({layout['mode']})"
+    )
+
+
 @app.command("status")
 def status_command(
     json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON on stdout"),

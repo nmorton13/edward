@@ -180,6 +180,8 @@ uv run edward recent --since yesterday   # also: today, week, last-week, 7d, 202
 
 Theme names come from the configured summarizer model (`EDWARD_SUMMARIZER_*`), which reads the titles and summaries of a theme's most central **public** items only. Gmail, personal notes and local documents are never sent. Without a model, or with `--fallback-names`, themes are named from their topic labels.
 
+`edward board --json` returns the library as a map for the board app: one region per theme, placed so similar themes sit together, and one card per capture on a grid around its region's centre, with its title, summary, date, badges and project memberships. Positions are stored, so new captures take the next free spot in their theme and nothing else moves; `--relayout` recomputes the map.
+
 `recent` dates items by when you saved them. Captures from a bulk backfill (an import run of more than 50 items) are dated by the post's own date instead, since their save date is only the import date; these are marked `(posted)`.
 
 ---
