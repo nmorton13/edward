@@ -156,6 +156,38 @@ def test_unembedded_captures_go_to_unsorted(test_db: Database):
     assert any(r["name"] == "Unsorted" and r["count"] == 1 for r in payload["regions"])
 
 
+def test_related_items_are_nearest_by_meaning_and_skip_the_same_page(test_db: Database):
+    _library(test_db)
+    with test_db.transaction() as conn:
+        # A second capture of cap_garden_0's page: the same thing saved twice.
+        conn.execute(
+            """
+            INSERT INTO captures (id, origin_namespace, collection_channel, collector, acquisition_method,
+                                  retrieved_at, is_deleted, created_at, updated_at)
+            VALUES ('cap_garden_dup', 'web', 'test', 'test', 'manual', ?, 0, ?, ?);
+            """,
+            (NOW, NOW, NOW),
+        )
+        conn.execute(
+            "INSERT INTO capture_resources (capture_id, resource_id, relationship_type, created_at) VALUES ('cap_garden_dup', 'res_cap_garden_0', 'primary', ?);",
+            (NOW,),
+        )
+        ensure_layout(conn)
+        payload = board_payload(conn)
+    card = next(c for c in payload["cards"] if c["capture_id"] == "cap_garden_0")
+    ids = [r["capture_id"] for r in card["related"]]
+    assert len(ids) == 8
+    assert "cap_garden_0" not in ids and "cap_garden_dup" not in ids
+    assert all(i.startswith("cap_garden_") for i in ids)  # nearest are the same subject
+    scores = [r["score"] for r in card["related"]]
+    assert scores == sorted(scores, reverse=True)
+    assert isinstance(card["rank"], int)
+    theme_of = {c["capture_id"]: c["theme_id"] for c in payload["cards"]}
+    away = [r["capture_id"] for r in card["elsewhere"]]
+    assert len(away) == 3
+    assert all(theme_of[i] != card["theme_id"] for i in away)
+
+
 def test_slot_order_is_stable_regardless_of_cache_size():
     first = [slot_offset(i) for i in range(20)]
     assert slot_offset(3000) != slot_offset(0)

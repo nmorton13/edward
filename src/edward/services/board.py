@@ -28,6 +28,7 @@ from edward.services.themes import (
     _vector,
     capture_dates,
     capture_title,
+    load_capture_vectors,
     refresh_themes,
 )
 
@@ -54,6 +55,8 @@ BADGE_QUESTIONS = {
 }
 BADGE_THRESHOLD = 0.6
 MAX_BADGES = 3
+RELATED_LIMIT = 8
+ELSEWHERE_LIMIT = 3
 
 _GRID_CACHE: list[tuple[int, int]] = []
 
@@ -326,6 +329,46 @@ def _badges(conn: sqlite3.Connection) -> dict[str, list[str]]:
     return badges
 
 
+def related_captures(
+    conn: sqlite3.Connection, limit: int = RELATED_LIMIT, elsewhere: int = ELSEWHERE_LIMIT
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """Each capture's nearest captures by meaning: overall, and from other themes.
+
+    ``near`` are the closest captures anywhere (mostly its own theme, since themes are
+    groups of near neighbours). ``elsewhere`` are the closest from *other* themes: the
+    cross-links worth following. Other captures of the same page are skipped: they are
+    the same thing saved twice, not a related idea.
+    """
+    ids, matrix = load_capture_vectors(conn)
+    if not ids:
+        return {}
+    pages: dict[str, set[str]] = defaultdict(set)
+    for r in conn.execute("SELECT capture_id, resource_id FROM capture_resources;"):
+        pages[r["capture_id"]].add(r["resource_id"])
+    theme_of = {
+        r["capture_id"]: r["theme_id"]
+        for r in conn.execute("SELECT capture_id, theme_id FROM theme_members;")
+    }
+    sims = matrix @ matrix.T
+    related: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for i, cid in enumerate(ids):
+        near: list[dict[str, Any]] = []
+        away: list[dict[str, Any]] = []
+        for j in np.argsort(-sims[i]):
+            other = ids[j]
+            if other == cid or pages[cid] & pages[other]:
+                continue
+            hit = {"capture_id": other, "score": round(float(sims[i, j]), 4)}
+            if len(near) < limit:
+                near.append(hit)
+            if len(away) < elsewhere and theme_of.get(other) != theme_of.get(cid):
+                away.append(hit)
+            if len(near) == limit and len(away) == elsewhere:
+                break
+        related[cid] = {"near": near, "elsewhere": away}
+    return related
+
+
 def board_payload(conn: sqlite3.Connection) -> dict[str, Any]:
     """Everything the board app draws, in canvas units at zoom 1."""
     dates = capture_dates(conn)
@@ -371,10 +414,11 @@ def board_payload(conn: sqlite3.Connection) -> dict[str, Any]:
             }
         )
 
+    related = related_captures(conn)
     cards = []
     for r in conn.execute(
         """
-        SELECT bc.capture_id, bc.theme_id, bc.x, bc.y, bc.pinned FROM board_cards bc
+        SELECT bc.capture_id, bc.theme_id, bc.slot, bc.x, bc.y, bc.pinned FROM board_cards bc
         JOIN captures c ON c.id = bc.capture_id AND c.is_deleted = 0 ORDER BY bc.capture_id;
         """
     ):
@@ -385,9 +429,12 @@ def board_payload(conn: sqlite3.Connection) -> dict[str, Any]:
             {
                 "capture_id": cid,
                 "theme_id": r["theme_id"],
+                "rank": r["slot"],
                 "x": round(r["x"], 1),
                 "y": round(r["y"], 1),
                 "pinned": bool(r["pinned"]),
+                "related": related.get(cid, {}).get("near", []),
+                "elsewhere": related.get(cid, {}).get("elsewhere", []),
                 "title": capture_title(conn, cid),
                 "summary": _capture_summary(conn, cid),
                 "url": prim["canonical_url"] if prim else None,
