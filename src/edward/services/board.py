@@ -36,7 +36,7 @@ CARD_WIDTH = 280
 CARD_HEIGHT = 150
 CELL_WIDTH = 320
 CELL_HEIGHT = 190
-REGION_GAP = 360
+REGION_GAP = 560
 UNSORTED = "unsorted"
 
 # Jev signals worth a badge, and their short labels.
@@ -389,7 +389,7 @@ def board_payload(conn: sqlite3.Connection) -> dict[str, Any]:
                 "y": round(r["y"], 1),
                 "pinned": bool(r["pinned"]),
                 "title": capture_title(conn, cid),
-                "summary": _capture_summary(conn, cid)[:320],
+                "summary": _capture_summary(conn, cid),
                 "url": prim["canonical_url"] if prim else None,
                 "form": prim["primary_form"] if prim else None,
                 "date": when.isoformat() if when else None,
