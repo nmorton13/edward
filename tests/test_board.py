@@ -205,6 +205,7 @@ def test_cli_board_json(test_db: Database, monkeypatch):
     card = data["cards"][0]
     for key in (
         "capture_id",
+        "resource_ids",
         "theme_id",
         "x",
         "y",

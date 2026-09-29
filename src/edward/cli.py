@@ -486,9 +486,12 @@ def search_command(
     form: str | None = typer.Option(None, "--form", help="Filter by form (article, paper, etc.)"),
     project: str | None = typer.Option(None, "--project", help="Filter by project ID"),
     limit: int = typer.Option(20, "--limit", "-l", help="Maximum results to return"),
+    all_chunks: bool = typer.Option(
+        False, "--all-chunks", help="List every matching passage instead of one result per page"
+    ),
     json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON on stdout"),
 ) -> None:
-    """Search captures, resources, and findings using FTS5."""
+    """Search captures, resources, and findings using FTS5. One result per page unless --all-chunks."""
     db, _ = get_services()
     with db.connection() as conn:
         response = search_lexical(
@@ -499,6 +502,7 @@ def search_command(
             topic=topic,
             form=form,
             project=project,
+            group_by_resource=not all_chunks,
         )
 
     if json_mode:
@@ -506,8 +510,9 @@ def search_command(
     else:
         out_console.print(f"[bold]Search Results for:[/bold] '{query}' ({response.count} matches)")
         for idx, item in enumerate(response.results, 1):
+            more = f" [dim]({item.hits} matches)[/dim]" if item.hits and item.hits > 1 else ""
             out_console.print(
-                f"\n{idx}. [{item.object_type.upper()}] [cyan]{item.id}[/cyan] - {item.title or '(Untitled)'}"
+                f"\n{idx}. [{item.object_type.upper()}] [cyan]{item.id}[/cyan] - {item.title or '(Untitled)'}{more}"
             )
             if item.canonical_url:
                 out_console.print(f"   URL: {item.canonical_url}")

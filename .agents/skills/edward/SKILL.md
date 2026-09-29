@@ -41,7 +41,7 @@ After `sync x`, thread unrolling runs automatically when `bird` is available. Ch
 
 ### Find, inspect, and answer
 
-- `edward search QUERY`: exact lexical search, optionally filtered by intent, topic, form, or project.
+- `edward search QUERY`: exact lexical search, optionally filtered by intent, topic, form, or project. Returns one result per page (its best-matching passage) with `hits` counting that page's matches; `--all-chunks` lists every matching passage.
 - `edward similar ID`: items similar in meaning to an existing capture, resource, or finding, using its stored embedding. The item's own captures, pages, and findings are excluded. Use `--group-by capture` for one hit per capture (what a person thinks of as one saved item), `--exclude-project` to find related material not yet in a project.
 - `edward ask QUESTION`: search the saved corpus, review up to 50 ranked candidates by default, and return a citation-backed answer. With a configured answer model, Edward reviews the retrieved set in bounded batches before synthesis. Use `--no-model --json` when the calling agent will read the evidence packet and answer itself; inspect the complete `items` array, including source metadata and supporting passages, rather than treating the human lookup text as exhaustive. Use `--project` to limit scope and `--limit` to adjust the number of retrieved items. Report the evidence coverage and do not imply that a bounded retrieval searched every possible phrasing or source.
 - `edward show ID`: inspect a capture, resource, or finding and its provenance.

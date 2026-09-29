@@ -136,6 +136,8 @@ class SearchItem(BaseModel):
     created_at: str | None = None
     resource_id: str | None = None
     canonical_url: str | None = None
+    # Set when results are grouped by page: how many matches that page had in total.
+    hits: int | None = None
 
 
 class SearchResponse(BaseModel):

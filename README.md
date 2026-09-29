@@ -135,7 +135,8 @@ Add to crontab (`crontab -e`) to run every hour:
 ### Exact Lexical Search (`search`)
 
 ```bash
-# Search for exact phrases or terms across all resources
+# Search for exact phrases or terms across all resources (one result per page;
+# --all-chunks lists every matching passage of long pages)
 uv run edward search "proof-of-work"
 
 # Filter by primary form, topic, or signal

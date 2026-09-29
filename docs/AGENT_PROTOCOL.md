@@ -161,6 +161,8 @@ edward search "speculative decoding latency" \
   --json
 ```
 
+Results are one per page: long pages are indexed as many chunks, so without grouping a single page could fill every slot. Each result is the page's best-matching hit (it may be a `chunk`, `resource`, `finding`, or `capture`, with `resource_id` naming the page) and `hits` counts all of that page's matches; `--limit` counts pages. Pass `--all-chunks` (MCP: `all_chunks=True`) for every matching passage.
+
 **JSON Output Format:**
 ```json
 {

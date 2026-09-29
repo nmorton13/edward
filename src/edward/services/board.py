@@ -374,14 +374,16 @@ def board_payload(conn: sqlite3.Connection) -> dict[str, Any]:
     dates = capture_dates(conn)
     badges = _badges(conn)
     primary: dict[str, sqlite3.Row] = {}
+    pages: dict[str, list[str]] = defaultdict(list)
     for r in conn.execute(
         """
-        SELECT cr.capture_id, r.canonical_url, r.primary_form FROM capture_resources cr
+        SELECT cr.capture_id, r.id, r.canonical_url, r.primary_form FROM capture_resources cr
         JOIN resources r ON r.id = cr.resource_id AND r.is_deleted = 0
         ORDER BY cr.capture_id, cr.created_at;
         """
     ):
         primary.setdefault(r["capture_id"], r)
+        pages[r["capture_id"]].append(r["id"])
     memberships: dict[str, list[dict[str, str]]] = defaultdict(list)
     for r in conn.execute(
         """
@@ -438,6 +440,7 @@ def board_payload(conn: sqlite3.Connection) -> dict[str, Any]:
                 "title": capture_title(conn, cid),
                 "summary": _capture_summary(conn, cid),
                 "url": prim["canonical_url"] if prim else None,
+                "resource_ids": pages.get(cid, []),
                 "form": prim["primary_form"] if prim else None,
                 "date": when.isoformat() if when else None,
                 "date_basis": basis,
