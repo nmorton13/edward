@@ -8,6 +8,7 @@ from typing import Any, NoReturn
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from edward.blobs import BlobStore
 from edward.db import (
@@ -87,6 +88,21 @@ def get_services(db_path: Path | None = None) -> tuple[Database, BlobStore]:
     database.run_migrations()
     blob_store = BlobStore(data_dir / "blobs")
     return database, blob_store
+
+
+def _one_line(text: str, limit: int) -> str:
+    """Collapse whitespace and trim to a word boundary, for list output."""
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0].rstrip(" .,;:-") + "…"
+
+
+def _snippet_markup(snippet: str) -> str:
+    """An FTS snippet on one line, with its <b> matches shown in bold."""
+    flat = _one_line(snippet, 180)
+    parts = flat.replace("</b>", "<b>").split("<b>")
+    return "".join(f"[bold]{escape(p)}[/bold]" if i % 2 else escape(p) for i, p in enumerate(parts))
 
 
 def output_json_payload(data: Any, exit_code: int = 0) -> None:
@@ -508,16 +524,18 @@ def search_command(
     if json_mode:
         output_json_payload(response)
     else:
-        out_console.print(f"[bold]Search Results for:[/bold] '{query}' ({response.count} matches)")
+        out_console.print(
+            f"[bold]{response.count} results for '{escape(query)}'[/bold] [dim](best match first)[/dim]"
+        )
         for idx, item in enumerate(response.results, 1):
-            more = f" [dim]({item.hits} matches)[/dim]" if item.hits and item.hits > 1 else ""
-            out_console.print(
-                f"\n{idx}. [{item.object_type.upper()}] [cyan]{item.id}[/cyan] - {item.title or '(Untitled)'}{more}"
-            )
-            if item.canonical_url:
-                out_console.print(f"   URL: {item.canonical_url}")
+            # One line per result so the ranking is readable at a glance.
+            title = _one_line(item.title or "(Untitled)", 100)
+            more = f"  [dim]{item.hits} matches[/dim]" if item.hits and item.hits > 1 else ""
+            out_console.print(f"\n[bold]{idx:>2}. {escape(title)}[/bold]{more}")
+            detail = [item.canonical_url or "", f"{item.object_type} {item.id}"]
+            out_console.print(f"    [dim]{escape('  ·  '.join(d for d in detail if d))}[/dim]")
             if item.snippet:
-                out_console.print(f"   {item.snippet}")
+                out_console.print(f"    {_snippet_markup(item.snippet)}")
 
 
 @app.command("similar")
