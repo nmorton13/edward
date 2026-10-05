@@ -114,7 +114,7 @@ Agents can use all core Edward capabilities through the CLI:
 - **Capture and import:** `add`, `sync x`, `sync gmail`, and `import-research` (bundle or Markdown).
 - **Find and inspect:** `search`, `ask`, `show`, and `export` (JSONL corpus or bounded evidence packet).
 - **Organize and review:** `annotate`, `remove-intent`, `intents`, `accept-intent`, `classify`, `reclassify`, `judgment list`, and `project` workflows (`create`, `list`, `add`, `note`, `context`, `outline`).
-- **Process and maintain:** `status`, `process`, `retry --failed`, `purge-jobs`, `reindex`, `repair-titles`, `repair-threads`, `migrate-media`, `backfill-shortlinks`, `repair-chunks`, `backup`, `doctor`, and `purge --confirm`.
+- **Process and maintain:** `status`, `process`, `retry --failed`, `purge-jobs`, `reindex`, `repair-titles`, `repair-threads`, `migrate-media`, `backfill-shortlinks`, `repair-chunks`, `repair-link-jobs` (preview with `--dry-run`; applies page-fetch retry rules to historical jobs), `repair-ocr-jobs` (preview with `--dry-run`; completes historical no-text OCR retries without deleting images), `backup`, `doctor`, and `purge --confirm`.
 
 Use `edward --help`, `edward COMMAND --help`, `edward project --help`, and `edward sync --help` for options available in the installed version. Permanent deletion with `purge` requires an explicit user request.
 
@@ -477,3 +477,5 @@ The agent should test the configuration:
 1. Run `uv run edward mcp --help` to confirm CLI entrypoint operates.
 2. Run `uv run edward doctor --json` to confirm database and blob health.
 3. Inform the user that restarting their client application will activate the 27 tools.
+
+Page fetching uses saved URL expansions where available without changing resource identity. HTTP 429 honors Retry-After without consuming attempts; timeouts and temporary server failures use bounded retries. Access restrictions, missing pages, unsafe URLs, invalid certificates, redirect failures, and oversized responses become failed immediately with diagnostics retained. `status --json` reports `processing_jobs.link_failures` by pending/failed and reason. `retry --failed` leaves known unavailable pages alone; use `--include-unavailable-links` only after deciding to try them again. There is no automatic login or paywall bypass.

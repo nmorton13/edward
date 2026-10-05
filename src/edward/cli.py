@@ -1136,7 +1136,12 @@ def _print_project_matches(matches: dict[str, Any] | None) -> None:
 
 @app.command("retry")
 def retry_command(
-    failed: bool = typer.Option(False, "--failed", help="Retry all failed processing jobs"),
+    failed: bool = typer.Option(False, "--failed", help="Retry eligible failed processing jobs"),
+    include_unavailable_links: bool = typer.Option(
+        False,
+        "--include-unavailable-links",
+        help="Also retry access-denied, missing, or otherwise unavailable pages",
+    ),
     json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON on stdout"),
 ) -> None:
     """Retry processing jobs that have failed."""
@@ -1147,7 +1152,7 @@ def retry_command(
 
     db, _ = get_services()
     with db.transaction() as conn:
-        count = retry_failed_jobs(conn)
+        count = retry_failed_jobs(conn, include_unavailable_links=include_unavailable_links)
 
     if json_mode:
         output_json_payload({"status": "retried", "count": count})
@@ -1532,11 +1537,20 @@ def status_command(
             for stg, counts in proc_status["by_stage_status"].items():
                 detail = ", ".join(f"{status} {count}" for status, count in counts.items())
                 out_console.print(f"  {stg}: {detail}")
+        if proc_status["skipped"].get("attachment-ocr"):
+            out_console.print(
+                f"  OCR skipped (no usable text): {proc_status['skipped']['attachment-ocr']}"
+            )
         if proc_status["failure_reasons"]:
             out_console.print("Failed jobs by reason:")
             for stg, reasons in proc_status["failure_reasons"].items():
                 detail = ", ".join(f"{reason} {count}" for reason, count in reasons.items())
                 out_console.print(f"  {stg}: {detail}")
+        if proc_status["link_failures"]:
+            out_console.print("Linked pages needing attention:")
+            for state, reasons in proc_status["link_failures"].items():
+                detail = ", ".join(f"{reason} {count}" for reason, count in reasons.items())
+                out_console.print(f"  {state}: {detail}")
         out_console.print("\nCorpus:")
         out_console.print(f"  Captures:    {cap_count}")
         out_console.print(f"  Resources:   {res_count}")
@@ -1879,6 +1893,47 @@ def ask_command(
             out_console.print("Claim support has not been independently verified.")
         if ans.get("citations"):
             out_console.print("\nCitations: " + ", ".join(ans["citations"]), markup=False)
+
+
+@app.command("repair-link-jobs")
+def repair_link_jobs_command(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without changing job states"),
+    json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON on stdout"),
+) -> None:
+    """Apply link retry rules to old jobs; preserve every bookmark and diagnostic."""
+    from edward.services.processor import reconcile_link_jobs
+
+    try:
+        db, blob_store = get_services()
+        with db.transaction() as conn:
+            result = reconcile_link_jobs(conn, blob_store, dry_run=dry_run)
+    except Exception as exc:
+        handle_error(str(exc), as_json=json_mode)
+    if json_mode:
+        output_json_payload(result)
+    out_console.print(result)
+
+
+@app.command("repair-ocr-jobs")
+def repair_ocr_jobs_command(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without changing job states"),
+    json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON on stdout"),
+) -> None:
+    """Mark historical no-text OCR retries as completed/skipped; keep every image."""
+    from edward.services.processor import reconcile_no_text_ocr_jobs
+
+    try:
+        db, _ = get_services()
+        with db.transaction() as conn:
+            result = reconcile_no_text_ocr_jobs(conn, dry_run=dry_run)
+    except Exception as exc:
+        handle_error(str(exc), as_json=json_mode)
+    if json_mode:
+        output_json_payload(result)
+    if dry_run:
+        out_console.print(f"No-text OCR jobs eligible for repair: {result['matched']}")
+    else:
+        out_console.print(f"No-text OCR jobs marked completed/skipped: {result['repaired']}")
 
 
 @app.command("repair-titles")

@@ -23,6 +23,7 @@ from edward.models import generate_id, make_job_key
 from edward.services.subprocess_runner import is_tool_available, run_tool
 
 OCR_STAGE = "attachment-ocr"
+NO_USABLE_TEXT_MESSAGE = "No usable text was found in the image"
 
 # A screenshot of a chat or a code block can be long; a photo yields nothing.
 # These bounds exist to stop a pathological image from stalling a worker, not
@@ -93,9 +94,9 @@ def enqueue_ocr_extraction(
 def ocr_image_bytes(image_bytes: bytes, *, language: str = "eng") -> str:
     """Read text out of an image with the local tesseract binary.
 
-    Raises :class:`OcrExtractionError` when tesseract is unavailable, the image
-    is oversized, or nothing legible comes back. Callers treat "no text" as a
-    normal outcome, not a failure to retry.
+    Return an empty string when OCR succeeds without enough legible text.
+    Tool failures and oversized images raise :class:`OcrExtractionError`;
+    an image without usable text is a normal outcome, not a retryable failure.
     """
     if len(image_bytes) > MAX_IMAGE_BYTES:
         raise OcrExtractionError(
@@ -125,7 +126,7 @@ def ocr_image_bytes(image_bytes: bytes, *, language: str = "eng") -> str:
 
     text = _normalize_ocr_text(result.stdout or "")
     if len(text) < MIN_USABLE_CHARS:
-        raise OcrExtractionError("No usable text was found in the image")
+        return ""
     return text[:MAX_OCR_CHARS]
 
 

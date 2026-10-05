@@ -4,6 +4,7 @@ import datetime
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
 import uuid
@@ -22,9 +23,18 @@ from edward.services.classification import (
     run_classification_pipeline,
 )
 from edward.services.extract import ExtractionResult, clean_html_simple, extract_content
-from edward.services.llm import LLMRateLimitError
-from edward.services.network import NetworkError, safe_fetch_url
-from edward.services.ocr import OCR_STAGE, format_ocr_passage, ocr_image_bytes
+from edward.services.llm import LLMRateLimitError, parse_retry_after
+from edward.services.network import (
+    HTTPFetchError,
+    link_failure_reason,
+    safe_fetch_url,
+)
+from edward.services.ocr import (
+    NO_USABLE_TEXT_MESSAGE,
+    OCR_STAGE,
+    format_ocr_passage,
+    ocr_image_bytes,
+)
 from edward.services.pdf import PDF_STAGE, extract_pdf_text
 from edward.services.privacy import PrivacyTransmissionError
 from edward.services.resource import (
@@ -37,6 +47,7 @@ from edward.services.shortlinks import (
     is_shortlink,
     looks_like_shortlink_interstitial,
     resolve_shortlink,
+    saved_link_destination,
 )
 from edward.services.subprocess_runner import sanitize_error_message
 
@@ -265,6 +276,20 @@ def _load_job_context(conn: sqlite3.Connection, job: dict[str, Any]) -> dict[str
         if not res_row or not res_row["canonical_url"]:
             raise ValueError(f"Resource {resource_id} has no canonical_url")
         context["canonical_url"] = res_row["canonical_url"]
+        if is_shortlink(context["canonical_url"]):
+            context["saved_snapshot_hashes"] = [
+                row["content_hash"]
+                for row in conn.execute(
+                    """
+                    SELECT DISTINCT ss.content_hash FROM capture_resources linked
+                    JOIN capture_resources primary_source ON primary_source.capture_id = linked.capture_id
+                        AND primary_source.relationship_type = 'primary'
+                    JOIN source_snapshots ss ON ss.resource_id = primary_source.resource_id
+                    WHERE linked.resource_id = ?;
+                    """,
+                    (resource_id,),
+                )
+            ]
 
     elif stage == "extract":
         if not resource_id:
@@ -533,6 +558,19 @@ def _load_job_context(conn: sqlite3.Connection, job: dict[str, Any]) -> dict[str
     return context
 
 
+def _saved_fetch_url(blob_store: BlobStore, context: dict[str, Any]) -> str:
+    canonical_url = context["canonical_url"]
+    for content_hash in context.get("saved_snapshot_hashes", []):
+        try:
+            payload = json.loads(blob_store.read_bytes(content_hash))
+        except (OSError, ValueError):
+            continue
+        destination = saved_link_destination(payload, canonical_url)
+        if destination:
+            return destination
+    return canonical_url
+
+
 def _perform_job_work(
     blob_store: BlobStore,
     job: dict[str, Any],
@@ -544,11 +582,12 @@ def _perform_job_work(
 
     if stage == "resource-fetch":
         canonical_url = context["canonical_url"]
-        fetch_result = safe_fetch_url(canonical_url)
+        fetch_result = safe_fetch_url(_saved_fetch_url(blob_store, context))
         if fetch_result.status_code >= 400:
-            raise NetworkError(
-                f"HTTP fetch returned error status {fetch_result.status_code} for '{canonical_url}'"
-            )
+            retry_after = parse_retry_after(fetch_result.retry_after)
+            if retry_after is not None and not math.isfinite(retry_after):
+                retry_after = None
+            raise HTTPFetchError(fetch_result.status_code, retry_after=retry_after)
         return {"fetch_result": fetch_result}
 
     elif stage == "extract":
@@ -628,13 +667,16 @@ def _perform_job_work(
         attachment = context["attachment"]
         image_bytes = blob_store.read_bytes(attachment["content_hash"])
         text = ocr_image_bytes(image_bytes)
-        return {
+        result = {
             "attachment_id": attachment["id"],
             "file_name": attachment["file_name"],
             "text": text,
             "parent_resource_id": context.get("parent_resource_id"),
             "input_hash": attachment["content_hash"],
         }
+        if not text:
+            result["skipped"] = "ocr-no-text"
+        return result
     elif stage == "classify":
         target_data = context["target_data"]
         form, result = classify_target(
@@ -836,6 +878,9 @@ RATE_LIMIT_MAX_DELAY_SEC = 900.0
 
 def _rate_limit_delay(error: Exception | None) -> float | None:
     """Seconds to wait before retrying a rate-limited job, or None if not rate limited."""
+    if isinstance(error, HTTPFetchError) and error.status_code == 429:
+        hint = error.retry_after
+        return max(hint, 1.0) if hint is not None else RATE_LIMIT_DEFAULT_DELAY_SEC
     if not isinstance(error, (LLMRateLimitError, TypeSafeRateLimitError)):
         return None
     hint = error.retry_after
@@ -924,7 +969,10 @@ def _persist_job_result(
             else ((work_result.get("error") if work_result else None) or "Stage failed")
         )
         err_str = sanitize_error_message(str(err_msg))
-        is_terminal = isinstance(job_error, PrivacyTransmissionError)
+        link_reason = link_failure_reason(err_str) if stage == "resource-fetch" else None
+        is_terminal = isinstance(job_error, PrivacyTransmissionError) or bool(
+            link_reason and not link_reason[1]
+        )
 
         if attempts >= max_attempts or failed_result or is_terminal:
             if owner:
@@ -960,6 +1008,8 @@ def _persist_job_result(
                 )
         else:
             backoff_sec = 5 * (2**attempts)
+            if isinstance(job_error, HTTPFetchError) and job_error.retry_after is not None:
+                backoff_sec = max(backoff_sec, job_error.retry_after)
             next_avail = (
                 datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=backoff_sec)
             ).isoformat()
@@ -1073,30 +1123,39 @@ def _persist_job_result(
         return "completed"
 
     elif stage == OCR_STAGE:
+        skipped = work_result.get("skipped") == "ocr-no-text"
+        # Keep a stable diagnostic so status can distinguish skipped OCR from
+        # extracted text without adding a new job state or losing retry history.
+        skip_message = NO_USABLE_TEXT_MESSAGE if skipped else None
         if owner:
             cursor = conn.execute(
                 """
                 UPDATE processing_jobs
                 SET status = 'completed', input_hash = ?, completed_at = ?, updated_at = ?,
+                    last_error = ?,
                     lease_owner = NULL, lease_expires_at = NULL
                 WHERE id = ? AND status = 'running' AND lease_owner = ?
                   AND (lease_expires_at IS NULL OR lease_expires_at > ?);
                 """,
-                (work_result["input_hash"], now_iso, now_iso, job_id, owner, now_iso),
+                (work_result["input_hash"], now_iso, now_iso, skip_message, job_id, owner, now_iso),
             )
         else:
             cursor = conn.execute(
                 """
                 UPDATE processing_jobs
                 SET status = 'completed', input_hash = ?, completed_at = ?, updated_at = ?,
+                    last_error = ?,
                     lease_owner = NULL, lease_expires_at = NULL
                 WHERE id = ? AND status = 'running';
                 """,
-                (work_result["input_hash"], now_iso, now_iso, job_id),
+                (work_result["input_hash"], now_iso, now_iso, skip_message, job_id),
             )
         if cursor.rowcount == 0:
             conn.rollback()
             return "lost-lease"
+
+        if skipped:
+            return "completed"
 
         # OCR text joins the post that carried the image, under a provenance
         # marker, so image-read words are searchable but never mistaken for
@@ -2495,23 +2554,80 @@ def process_pending_jobs(
     }
 
 
-def retry_failed_jobs(conn: sqlite3.Connection) -> int:
-    """Reset all failed jobs to pending status with attempts reset to zero."""
+def retry_failed_jobs(conn: sqlite3.Connection, *, include_unavailable_links: bool = False) -> int:
+    """Retry failed jobs, leaving known unavailable links alone unless explicitly requested."""
     now_iso = datetime.datetime.now(datetime.UTC).isoformat()
-    cursor = conn.execute(
-        """
-        UPDATE processing_jobs
-        SET status = 'pending',
-            attempts = 0,
-            available_at = ?,
-            lease_owner = NULL,
-            lease_expires_at = NULL,
-            updated_at = ?
-        WHERE status = 'failed';
-        """,
-        (now_iso, now_iso),
-    )
-    return cursor.rowcount
+    count = 0
+    for row in conn.execute(
+        "SELECT id, stage, last_error FROM processing_jobs WHERE status = 'failed' AND lease_owner IS NULL;"
+    ).fetchall():
+        reason = (
+            link_failure_reason(row["last_error"] or "")
+            if row["stage"] == "resource-fetch"
+            else None
+        )
+        if not include_unavailable_links and reason and not reason[1]:
+            continue
+        count += conn.execute(
+            """
+            UPDATE processing_jobs SET status = 'pending', attempts = 0, available_at = ?,
+                completed_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+            WHERE id = ? AND status = 'failed' AND lease_owner IS NULL;
+            """,
+            (now_iso, now_iso, row["id"]),
+        ).rowcount
+    return count
+
+
+def reconcile_link_jobs(
+    conn: sqlite3.Connection, blob_store: BlobStore | None = None, *, dry_run: bool = False
+) -> dict[str, Any]:
+    """Apply the page-fetch retry policy to historical jobs without removing any sources."""
+    now_iso = datetime.datetime.now(datetime.UTC).isoformat()
+    retired = retried = recovered = 0
+    for row in conn.execute(
+        """SELECT * FROM processing_jobs
+        WHERE stage = 'resource-fetch' AND status IN ('pending', 'failed') AND lease_owner IS NULL;"""
+    ).fetchall():
+        reason = link_failure_reason(row["last_error"] or "")
+        if reason is None:
+            continue
+        saved_destination = False
+        if blob_store is not None:
+            context = _load_job_context(conn, dict(row))
+            canonical_url = context["canonical_url"]
+            # Only supersede a diagnostic from an older attempt at the short URL.
+            saved_destination = bool(
+                canonical_url in (row["last_error"] or "")
+                and _saved_fetch_url(blob_store, context) != canonical_url
+            )
+        if row["status"] == "pending" and not reason[1] and not saved_destination:
+            retired += 1
+            if not dry_run:
+                conn.execute(
+                    """UPDATE processing_jobs SET status = 'failed', completed_at = ?,
+                    updated_at = ?, lease_expires_at = NULL
+                    WHERE id = ? AND status = 'pending' AND lease_owner IS NULL;""",
+                    (now_iso, now_iso, row["id"]),
+                )
+        elif row["status"] == "failed" and (reason[1] or saved_destination):
+            if saved_destination:
+                recovered += 1
+            else:
+                retried += 1
+            if not dry_run:
+                conn.execute(
+                    """UPDATE processing_jobs SET status = 'pending', attempts = 0,
+                    available_at = ?, completed_at = NULL, updated_at = ?, lease_expires_at = NULL
+                    WHERE id = ? AND status = 'failed' AND lease_owner IS NULL;""",
+                    (now_iso, now_iso, row["id"]),
+                )
+    return {
+        "unavailable_marked_failed": retired,
+        "temporary_failures_requeued": retried,
+        "saved_destination_requeued": recovered,
+        "dry_run": dry_run,
+    }
 
 
 def count_jobs(
@@ -2616,12 +2732,31 @@ def get_processing_status(conn: sqlite3.Connection) -> dict[str, Any]:
         stage_reasons = failure_reasons.setdefault(row["stage"], {})
         stage_reasons[reason] = stage_reasons.get(reason, 0) + 1
 
+    link_failures: dict[str, dict[str, int]] = {}
+    for row in conn.execute(
+        "SELECT status, last_error FROM processing_jobs WHERE stage = 'resource-fetch' AND status IN ('pending', 'failed');"
+    ):
+        reason = link_failure_reason(row["last_error"] or "")
+        counts = link_failures.setdefault(row["status"], {})
+        label = reason[0] if reason else "unknown"
+        counts[label] = counts.get(label, 0) + 1
+
+    skipped_ocr = conn.execute(
+        """
+        SELECT COUNT(*) FROM processing_jobs
+        WHERE stage = ? AND status = 'completed' AND last_error = ?;
+        """,
+        (OCR_STAGE, NO_USABLE_TEXT_MESSAGE),
+    ).fetchone()[0]
+
     return {
         "total": total,
+        "skipped": {OCR_STAGE: skipped_ocr},
         "by_status": by_status,
         "by_stage": by_stage,
         "by_stage_status": by_stage_status,
         "failure_reasons": failure_reasons,
+        "link_failures": link_failures,
     }
 
 
@@ -2664,6 +2799,42 @@ def enqueue_missing_capture_embed_jobs(conn: sqlite3.Connection) -> int:
         )
         queued += 1
     return queued
+
+
+def reconcile_no_text_ocr_jobs(
+    conn: sqlite3.Connection, *, dry_run: bool = False
+) -> dict[str, Any]:
+    """Retire only historical no-text OCR retries, preserving jobs and diagnostics."""
+    counts = dict(
+        conn.execute(
+            """
+            SELECT status, COUNT(*) FROM processing_jobs
+            WHERE stage = ? AND status IN ('pending', 'failed')
+              AND last_error = ? AND lease_owner IS NULL
+            GROUP BY status;
+            """,
+            (OCR_STAGE, NO_USABLE_TEXT_MESSAGE),
+        ).fetchall()
+    )
+    repaired = 0
+    if not dry_run:
+        now_iso = datetime.datetime.now(datetime.UTC).isoformat()
+        repaired = conn.execute(
+            """
+            UPDATE processing_jobs
+            SET status = 'completed', completed_at = ?, updated_at = ?,
+                lease_expires_at = NULL
+            WHERE stage = ? AND status IN ('pending', 'failed')
+              AND last_error = ? AND lease_owner IS NULL;
+            """,
+            (now_iso, now_iso, OCR_STAGE, NO_USABLE_TEXT_MESSAGE),
+        ).rowcount
+    return {
+        "matched": sum(counts.values()),
+        "repaired": repaired,
+        "by_previous_status": counts,
+        "dry_run": dry_run,
+    }
 
 
 def reconcile_completed_jobs(conn: sqlite3.Connection) -> dict[str, int]:

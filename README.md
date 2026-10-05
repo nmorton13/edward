@@ -336,10 +336,17 @@ uv run edward status --json
 uv run edward doctor
 
 # Retry any failed extraction or embedding jobs
+# Retry recoverable failures; unavailable links stay marked with their reason.
 uv run edward retry --failed
+uv run edward repair-link-jobs --dry-run --json
+uv run edward repair-link-jobs --json
 
 # Chunk and embed any live resources missing embeddings
 uv run edward reindex --embeddings
+
+# Complete historical OCR jobs that yielded no usable text; retain images
+uv run edward repair-ocr-jobs --dry-run
+uv run edward repair-ocr-jobs  # Mark old no-text OCR retries completed/skipped; keep images.
 
 # Re-chunk resources if extraction was updated or replaced
 uv run edward repair-chunks

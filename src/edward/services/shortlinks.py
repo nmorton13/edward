@@ -17,6 +17,7 @@ cannot walk a request somewhere unsafe.
 from __future__ import annotations
 
 import logging
+from typing import Any
 from urllib.parse import urlparse
 
 from edward.services.network import safe_fetch_url
@@ -91,3 +92,29 @@ def resolve_shortlink(url: str, timeout: float = RESOLVE_TIMEOUT_SECONDS) -> str
     if not final_url or final_url == url:
         return None
     return final_url
+
+
+def saved_link_destination(payload: Any, short_url: str) -> str | None:
+    """Read an exact URL expansion from saved source metadata, never from prose."""
+    destinations: set[str] = set()
+    pending = [payload]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if value.get("url") == short_url:
+                destination = (
+                    value.get("unwound_url")
+                    or value.get("expanded_url")
+                    or value.get("expandedUrl")
+                )
+                if isinstance(destination, str) and destination != short_url:
+                    try:
+                        parsed = urlparse(destination)
+                        if parsed.scheme in ("http", "https") and parsed.hostname:
+                            destinations.add(destination)
+                    except ValueError:
+                        pass
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return next(iter(destinations)) if len(destinations) == 1 else None

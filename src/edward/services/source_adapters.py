@@ -323,6 +323,7 @@ def _tweet_text(payload: Any) -> str | None:
 
 def _tweet_urls(entities: Any, text: str) -> list[str]:
     candidates: list[str] = []
+    expanded_shortlinks: set[str] = set()
     if isinstance(entities, dict):
         for item in entities.get("urls", []):
             if not isinstance(item, dict):
@@ -330,7 +331,21 @@ def _tweet_urls(entities: Any, text: str) -> list[str]:
             url = item.get("expanded_url") or item.get("expandedUrl") or item.get("url")
             if isinstance(url, str):
                 candidates.append(url)
-    candidates.extend(URL_PATTERN.findall(text))
+                short_url = item.get("url")
+                try:
+                    parsed = urlparse(url)
+                    if (
+                        isinstance(short_url, str)
+                        and short_url != url
+                        and parsed.scheme in ("http", "https")
+                        and parsed.hostname
+                    ):
+                        expanded_shortlinks.add(short_url)
+                except ValueError:
+                    pass
+    candidates.extend(
+        url for url in URL_PATTERN.findall(text) if url.rstrip(".,!?;:)") not in expanded_shortlinks
+    )
 
     unique: list[str] = []
     seen: set[str] = set()
