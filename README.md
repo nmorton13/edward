@@ -135,7 +135,8 @@ Add to crontab (`crontab -e`) to run every hour:
 ### Exact Lexical Search (`search`)
 
 ```bash
-# Search for exact phrases or terms across all resources
+# Search for exact phrases or terms across all resources (one result per page;
+# --all-chunks lists every matching passage of long pages)
 uv run edward search "proof-of-work"
 
 # Filter by primary form, topic, or signal
@@ -179,6 +180,8 @@ uv run edward recent --since yesterday   # also: today, week, last-week, 7d, 202
 ```
 
 Theme names come from the configured summarizer model (`EDWARD_SUMMARIZER_*`), which reads the titles and summaries of a theme's most central **public** items only. Gmail, personal notes and local documents are never sent. Without a model, or with `--fallback-names`, themes are named from their topic labels.
+
+`edward board --json` returns the library as a map for the board app: one region per theme, placed so similar themes sit together, and one card per capture on a grid around its region's centre, with its title, summary, date, badges and project memberships. Positions are stored, so new captures take the next free spot in their theme and nothing else moves; `--relayout` recomputes the map.
 
 `recent` dates items by when you saved them. Captures from a bulk backfill (an import run of more than 50 items) are dated by the post's own date instead, since their save date is only the import date; these are marked `(posted)`.
 
@@ -333,10 +336,17 @@ uv run edward status --json
 uv run edward doctor
 
 # Retry any failed extraction or embedding jobs
+# Retry recoverable failures; unavailable links stay marked with their reason.
 uv run edward retry --failed
+uv run edward repair-link-jobs --dry-run --json
+uv run edward repair-link-jobs --json
 
 # Chunk and embed any live resources missing embeddings
 uv run edward reindex --embeddings
+
+# Complete historical OCR jobs that yielded no usable text; retain images
+uv run edward repair-ocr-jobs --dry-run
+uv run edward repair-ocr-jobs  # Mark old no-text OCR retries completed/skipped; keep images.
 
 # Re-chunk resources if extraction was updated or replaced
 uv run edward repair-chunks

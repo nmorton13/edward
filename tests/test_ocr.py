@@ -156,8 +156,7 @@ def test_ocr_of_an_image_without_text_is_reported_not_invented(tmp_path):
     ocr_module.is_tool_available = lambda name: True
     ocr_module.run_tool = lambda *a, **k: _Result()
     try:
-        with pytest.raises(OcrExtractionError, match="No usable text"):
-            ocr_module.ocr_image_bytes(b"\xff\xd8fakejpeg")
+        assert ocr_module.ocr_image_bytes(b"\xff\xd8fakejpeg") == ""
     finally:
         ocr_module.is_tool_available = original_available
         ocr_module.run_tool = original_run
@@ -254,3 +253,252 @@ def test_ocr_job_key_names_the_attachment(test_db):
         ).fetchone()["job_key"]
 
     assert "att-42" in key
+
+
+# --------------------------------------------------------------------------
+# No-text outcomes must leave the queue without changing saved evidence.
+# --------------------------------------------------------------------------
+
+
+def _seed_image_job(db, blobs):
+    from edward.services.resource import store_resource_content
+
+    image = b"saved image bytes"
+    digest, _ = blobs.store_bytes(image)
+    with db.transaction() as conn:
+        _seed_capture(conn)
+        conn.execute("UPDATE captures SET user_note = 'My own note' WHERE id = 'cap-1';")
+        conn.execute(
+            """
+            INSERT INTO resources (id, identity_key, canonical_url, created_at, updated_at)
+            VALUES ('res-1', 'url:post-1', 'https://example.com/post-1', '2026-01-01', '2026-01-01');
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO capture_resources (capture_id, resource_id, created_at)
+            VALUES ('cap-1', 'res-1', '2026-01-01');
+            """
+        )
+        store_resource_content(conn, "res-1", "Original post text", capture_id="cap-1")
+        conn.execute(
+            """
+            INSERT INTO attachments (
+                id, object_type, object_id, file_name, mime_type,
+                content_hash, size_bytes, blob_path, created_at
+            ) VALUES ('att-1', 'resource', 'res-1', 'image.jpg', 'image/jpeg', ?, ?, ?, '2026-01-01');
+            """,
+            (digest, len(image), f"{digest[:2]}/{digest}"),
+        )
+        enqueue_ocr_extraction(conn, "cap-1", "att-1")
+    return digest, image
+
+
+def test_no_text_ocr_completes_once_without_appending_content(
+    test_db, test_blob_store, monkeypatch
+):
+    from edward.services import ocr as ocr_module
+    from edward.services.processor import get_processing_status, process_pending_jobs
+    from edward.services.subprocess_runner import SubprocessResult
+
+    digest, image = _seed_image_job(test_db, test_blob_store)
+    with test_db.connection() as conn:
+        before_contents = [tuple(row) for row in conn.execute("SELECT * FROM resource_contents")]
+        before_search = [tuple(row) for row in conn.execute("SELECT * FROM search_documents")]
+        before_jobs = conn.execute("SELECT COUNT(*) FROM processing_jobs").fetchone()[0]
+    calls = []
+    monkeypatch.setattr(ocr_module, "is_tool_available", lambda name: True)
+
+    def run_empty_ocr(*args, **kwargs):
+        calls.append(args)
+        return SubprocessResult(0, "   \n", "", 0.01)
+
+    monkeypatch.setattr(ocr_module, "run_tool", run_empty_ocr)
+    result = process_pending_jobs(test_db, test_blob_store, stage="attachment-ocr")
+    assert result["completed"] == 1
+    assert result["failed"] == 0
+    assert result["skipped"] == {"ocr-no-text": 1}
+    assert process_pending_jobs(test_db, test_blob_store, stage="attachment-ocr")["completed"] == 0
+    assert len(calls) == 1
+    with test_db.connection() as conn:
+        job = conn.execute("SELECT * FROM processing_jobs WHERE stage='attachment-ocr'").fetchone()
+        assert job["status"] == "completed"
+        assert job["attempts"] == 0
+        assert job["input_hash"] == digest
+        assert job["lease_owner"] is None
+        assert job["completed_at"] is not None
+        assert get_processing_status(conn)["skipped"] == {"attachment-ocr": 1}
+        assert conn.execute("SELECT COUNT(*) FROM processing_jobs").fetchone()[0] == before_jobs
+        assert [
+            tuple(row) for row in conn.execute("SELECT * FROM resource_contents")
+        ] == before_contents
+        assert [
+            tuple(row) for row in conn.execute("SELECT * FROM search_documents")
+        ] == before_search
+        assert (
+            conn.execute("SELECT user_note FROM captures WHERE id='cap-1'").fetchone()[0]
+            == "My own note"
+        )
+        assert conn.execute("SELECT COUNT(*) FROM attachments").fetchone()[0] == 1
+    assert test_blob_store.read_bytes(digest) == image
+
+
+@pytest.mark.parametrize("failure", ["missing-tool", "tool-error", "timeout"])
+def test_real_ocr_tool_failures_still_retry(test_db, test_blob_store, monkeypatch, failure):
+    from edward.services import ocr as ocr_module
+    from edward.services.processor import get_processing_status, process_pending_jobs
+    from edward.services.subprocess_runner import SubprocessResult, SubprocessTimeoutError
+
+    _seed_image_job(test_db, test_blob_store)
+    monkeypatch.setattr(ocr_module, "is_tool_available", lambda name: failure != "missing-tool")
+
+    def fail_ocr(*args, **kwargs):
+        if failure == "timeout":
+            raise SubprocessTimeoutError("OCR timed out")
+        return SubprocessResult(1, "", "Cannot decode image", 0.01)
+
+    monkeypatch.setattr(ocr_module, "run_tool", fail_ocr)
+    result = process_pending_jobs(test_db, test_blob_store, stage="attachment-ocr", limit=1)
+    assert result["failed"] == 1
+    assert result["skipped"] == {}
+    with test_db.connection() as conn:
+        job = conn.execute("SELECT * FROM processing_jobs WHERE stage='attachment-ocr'").fetchone()
+        assert job["status"] == "pending"
+        assert job["attempts"] == 1
+        assert job["last_error"]
+        assert get_processing_status(conn)["skipped"] == {"attachment-ocr": 0}
+
+
+def test_successful_ocr_still_appends_marked_text(test_db, test_blob_store, monkeypatch):
+    from edward.services import ocr as ocr_module
+    from edward.services.processor import get_processing_status, process_pending_jobs
+    from edward.services.subprocess_runner import SubprocessResult
+
+    _seed_image_job(test_db, test_blob_store)
+    monkeypatch.setattr(ocr_module, "is_tool_available", lambda name: True)
+    monkeypatch.setattr(
+        ocr_module,
+        "run_tool",
+        lambda *a, **kw: SubprocessResult(0, "Image benchmark: 79.0%", "", 0.01),
+    )
+    result = process_pending_jobs(test_db, test_blob_store, stage="attachment-ocr")
+    assert result["completed"] == 1
+    assert result["skipped"] == {}
+    with test_db.connection() as conn:
+        texts = [row[0] for row in conn.execute("SELECT clean_text FROM resource_contents")]
+        assert any(
+            "Image benchmark: 79.0%" in text and OCR_PROVENANCE_PREFIX in text for text in texts
+        )
+        assert get_processing_status(conn)["skipped"] == {"attachment-ocr": 0}
+        assert (
+            conn.execute("SELECT user_note FROM captures WHERE id='cap-1'").fetchone()[0]
+            == "My own note"
+        )
+
+
+def test_no_text_skip_respects_worker_lease(test_db, test_blob_store):
+    from edward.services.ocr import NO_USABLE_TEXT_MESSAGE
+    from edward.services.processor import _persist_job_result
+
+    digest, _ = _seed_image_job(test_db, test_blob_store)
+    with test_db.transaction() as conn:
+        conn.execute(
+            """
+            UPDATE processing_jobs SET status='running', lease_owner='worker-new',
+                lease_expires_at='2099-01-01' WHERE stage='attachment-ocr';
+            """
+        )
+    with test_db.transaction() as conn:
+        job = dict(
+            conn.execute("SELECT * FROM processing_jobs WHERE stage='attachment-ocr'").fetchone()
+        )
+        outcome = _persist_job_result(
+            conn,
+            test_blob_store,
+            job,
+            {"input_hash": digest, "skipped": "ocr-no-text"},
+            None,
+            worker_id="worker-old",
+        )
+        assert outcome == "lost-lease"
+    with test_db.connection() as conn:
+        row = conn.execute("SELECT * FROM processing_jobs WHERE stage='attachment-ocr'").fetchone()
+        assert row["status"] == "running"
+        assert row["lease_owner"] == "worker-new"
+        assert row["last_error"] != NO_USABLE_TEXT_MESSAGE
+
+
+def _seed_historical_ocr_jobs(db):
+    from edward.services.ocr import NO_USABLE_TEXT_MESSAGE
+
+    rows = [
+        ("pending-photo", "attachment-ocr", "pending", NO_USABLE_TEXT_MESSAGE, None),
+        ("failed-photo", "attachment-ocr", "failed", NO_USABLE_TEXT_MESSAGE, None),
+        ("missing-tool", "attachment-ocr", "pending", "tesseract is not installed", None),
+        ("tool-failure", "attachment-ocr", "failed", "tesseract exited with code 1", None),
+        ("other-stage", "resource-fetch", "pending", NO_USABLE_TEXT_MESSAGE, None),
+        ("running-photo", "attachment-ocr", "running", NO_USABLE_TEXT_MESSAGE, "active-worker"),
+        ("leased-photo", "attachment-ocr", "pending", NO_USABLE_TEXT_MESSAGE, "active-worker"),
+        ("finished-photo", "attachment-ocr", "completed", NO_USABLE_TEXT_MESSAGE, None),
+    ]
+    with db.transaction() as conn:
+        for job_id, stage, status, error, owner in rows:
+            conn.execute(
+                """
+                INSERT INTO processing_jobs (
+                    id,job_key,stage,status,last_error,lease_owner,attempts,
+                    available_at,created_at,updated_at
+                ) VALUES (?,?,?,?,?,?,2,'2026-01-01','2026-01-01','2026-01-01');
+                """,
+                (job_id, f"{stage}:{job_id}", stage, status, error, owner),
+            )
+
+
+def test_repair_no_text_ocr_is_exact_dry_run_safe_and_idempotent(test_db):
+    from edward.services.processor import get_processing_status, reconcile_no_text_ocr_jobs
+
+    _seed_historical_ocr_jobs(test_db)
+    with test_db.transaction() as conn:
+        before = {row["id"]: tuple(row) for row in conn.execute("SELECT * FROM processing_jobs")}
+        preview = reconcile_no_text_ocr_jobs(conn, dry_run=True)
+        assert preview == {
+            "matched": 2,
+            "repaired": 0,
+            "by_previous_status": {"failed": 1, "pending": 1},
+            "dry_run": True,
+        }
+        assert {
+            row["id"]: tuple(row) for row in conn.execute("SELECT * FROM processing_jobs")
+        } == before
+        result = reconcile_no_text_ocr_jobs(conn)
+        assert result["repaired"] == 2
+        after = {row["id"]: tuple(row) for row in conn.execute("SELECT * FROM processing_jobs")}
+        assert len(after) == len(before)
+        for job_id in before.keys() - {"pending-photo", "failed-photo"}:
+            assert after[job_id] == before[job_id]
+        for job_id in ("pending-photo", "failed-photo"):
+            row = conn.execute("SELECT * FROM processing_jobs WHERE id=?", (job_id,)).fetchone()
+            assert row["status"] == "completed"
+            assert row["attempts"] == 2  # Keep the retry history.
+            assert row["completed_at"] is not None
+        assert get_processing_status(conn)["skipped"] == {"attachment-ocr": 3}
+        assert reconcile_no_text_ocr_jobs(conn)["matched"] == 0
+
+
+def test_repair_ocr_cli_reports_preview_and_skipped_counts(test_db, cli_runner, monkeypatch):
+    import json
+
+    from edward import cli
+
+    _seed_historical_ocr_jobs(test_db)
+    monkeypatch.setattr(cli, "get_services", lambda: (test_db, None))
+    preview = cli_runner.invoke(cli.app, ["repair-ocr-jobs", "--dry-run", "--json"])
+    assert preview.exit_code == 0
+    assert json.loads(preview.stdout)["matched"] == 2
+    assert json.loads(preview.stdout)["repaired"] == 0
+    repaired = cli_runner.invoke(cli.app, ["repair-ocr-jobs", "--json"])
+    assert repaired.exit_code == 0
+    assert json.loads(repaired.stdout)["repaired"] == 2
+    status = cli_runner.invoke(cli.app, ["status", "--json"])
+    assert status.exit_code == 0
+    assert json.loads(status.stdout)["processing_jobs"]["skipped"]["attachment-ocr"] == 3

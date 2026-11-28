@@ -119,12 +119,15 @@ def create_mcp_server(
         form: str | None = None,
         project: str | None = None,
         limit: int = 20,
+        all_chunks: bool = False,
     ) -> dict[str, Any]:
         """Perform exact lexical full-text search across Edward captures, resources, and findings.
 
         Supports filtering by topic (e.g. 'software/systems', 'crypto/bitcoin', 'infrastructure/energy-grid'),
         intent ('essay-seed', 'deep-dive', 'counterevidence', 'fact-check', 'tool-eval', 'inspiration'),
         form ('article', 'paper', 'x-post', 'repository'), or project ID.
+        Returns one result per page (its best-matching passage, with `hits` counting all of that
+        page's matches); set all_chunks=True to list every matching passage instead.
         """
         database, _ = _get_services(db, blob_store)
         with database.connection() as conn:
@@ -136,6 +139,7 @@ def create_mcp_server(
                 topic=topic,
                 form=form,
                 project=project,
+                group_by_resource=not all_chunks,
             )
             return response.model_dump()
 

@@ -3,6 +3,7 @@
 import logging
 import re
 import sqlite3
+from typing import Any
 
 from edward.models import SearchItem, SearchResponse
 
@@ -235,8 +236,26 @@ def search_lexical(
     form: str | None = None,
     project: str | None = None,
     match_any: bool = False,
+    group_by_resource: bool = False,
 ) -> SearchResponse:
-    """Execute FTS5 search query with snippet extraction and filters, re-raising operational errors."""
+    """Execute FTS5 search query with snippet extraction and filters, re-raising operational errors.
+
+    A long page is indexed as many chunks, so one page can fill every result slot.
+    With ``group_by_resource`` each page appears once, as its best-matching hit, with
+    ``hits`` counting all of its matches; ``limit`` and ``offset`` then count pages.
+    """
+    if group_by_resource:
+        return _grouped_search(
+            conn,
+            query,
+            limit,
+            offset,
+            intent=intent,
+            topic=topic,
+            form=form,
+            project=project,
+            match_any=match_any,
+        )
     safe_query = sanitize_fts_query(query, match_any=match_any)
     if not safe_query:
         return SearchResponse(query=query, count=0, results=[])
@@ -426,4 +445,36 @@ def search_lexical(
             )
         )
 
+    return SearchResponse(query=query, count=len(results), results=results)
+
+
+GROUPED_OVERFETCH = 10
+
+
+def _grouped_search(
+    conn: sqlite3.Connection,
+    query: str,
+    limit: int,
+    offset: int,
+    **filters: Any,
+) -> SearchResponse:
+    """One result per page, in best-hit order, fetching more raw hits until enough pages."""
+    want = offset + limit
+    fetch = max(want * GROUPED_OVERFETCH, 50)
+    while True:
+        raw = search_lexical(conn, query, limit=fetch, **filters).results
+        order: list[str] = []
+        best: dict[str, SearchItem] = {}
+        counts: dict[str, int] = {}
+        for item in raw:
+            key = item.resource_id or f"{item.object_type}:{item.id}"
+            counts[key] = counts.get(key, 0) + 1
+            if key not in best:
+                best[key] = item
+                order.append(key)
+        # Stop when there are enough pages, or the index has no more hits to give.
+        if len(order) >= want or len(raw) < fetch:
+            break
+        fetch *= 4
+    results = [best[k].model_copy(update={"hits": counts[k]}) for k in order[offset:want]]
     return SearchResponse(query=query, count=len(results), results=results)

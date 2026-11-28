@@ -8,6 +8,7 @@ from typing import Any, NoReturn
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from edward.blobs import BlobStore
 from edward.db import (
@@ -87,6 +88,21 @@ def get_services(db_path: Path | None = None) -> tuple[Database, BlobStore]:
     database.run_migrations()
     blob_store = BlobStore(data_dir / "blobs")
     return database, blob_store
+
+
+def _one_line(text: str, limit: int) -> str:
+    """Collapse whitespace and trim to a word boundary, for list output."""
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0].rstrip(" .,;:-") + "…"
+
+
+def _snippet_markup(snippet: str) -> str:
+    """An FTS snippet on one line, with its <b> matches shown in bold."""
+    flat = _one_line(snippet, 180)
+    parts = flat.replace("</b>", "<b>").split("<b>")
+    return "".join(f"[bold]{escape(p)}[/bold]" if i % 2 else escape(p) for i, p in enumerate(parts))
 
 
 def output_json_payload(data: Any, exit_code: int = 0) -> None:
@@ -486,9 +502,12 @@ def search_command(
     form: str | None = typer.Option(None, "--form", help="Filter by form (article, paper, etc.)"),
     project: str | None = typer.Option(None, "--project", help="Filter by project ID"),
     limit: int = typer.Option(20, "--limit", "-l", help="Maximum results to return"),
+    all_chunks: bool = typer.Option(
+        False, "--all-chunks", help="List every matching passage instead of one result per page"
+    ),
     json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON on stdout"),
 ) -> None:
-    """Search captures, resources, and findings using FTS5."""
+    """Search captures, resources, and findings using FTS5. One result per page unless --all-chunks."""
     db, _ = get_services()
     with db.connection() as conn:
         response = search_lexical(
@@ -499,20 +518,24 @@ def search_command(
             topic=topic,
             form=form,
             project=project,
+            group_by_resource=not all_chunks,
         )
 
     if json_mode:
         output_json_payload(response)
     else:
-        out_console.print(f"[bold]Search Results for:[/bold] '{query}' ({response.count} matches)")
+        out_console.print(
+            f"[bold]{response.count} results for '{escape(query)}'[/bold] [dim](best match first)[/dim]"
+        )
         for idx, item in enumerate(response.results, 1):
-            out_console.print(
-                f"\n{idx}. [{item.object_type.upper()}] [cyan]{item.id}[/cyan] - {item.title or '(Untitled)'}"
-            )
-            if item.canonical_url:
-                out_console.print(f"   URL: {item.canonical_url}")
+            # One line per result so the ranking is readable at a glance.
+            title = _one_line(item.title or "(Untitled)", 100)
+            more = f"  [dim]{item.hits} matches[/dim]" if item.hits and item.hits > 1 else ""
+            out_console.print(f"\n[bold]{idx:>2}. {escape(title)}[/bold]{more}")
+            detail = [item.canonical_url or "", f"{item.object_type} {item.id}"]
+            out_console.print(f"    [dim]{escape('  ·  '.join(d for d in detail if d))}[/dim]")
             if item.snippet:
-                out_console.print(f"   {item.snippet}")
+                out_console.print(f"    {_snippet_markup(item.snippet)}")
 
 
 @app.command("similar")
@@ -1113,7 +1136,12 @@ def _print_project_matches(matches: dict[str, Any] | None) -> None:
 
 @app.command("retry")
 def retry_command(
-    failed: bool = typer.Option(False, "--failed", help="Retry all failed processing jobs"),
+    failed: bool = typer.Option(False, "--failed", help="Retry eligible failed processing jobs"),
+    include_unavailable_links: bool = typer.Option(
+        False,
+        "--include-unavailable-links",
+        help="Also retry access-denied, missing, or otherwise unavailable pages",
+    ),
     json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON on stdout"),
 ) -> None:
     """Retry processing jobs that have failed."""
@@ -1124,7 +1152,7 @@ def retry_command(
 
     db, _ = get_services()
     with db.transaction() as conn:
-        count = retry_failed_jobs(conn)
+        count = retry_failed_jobs(conn, include_unavailable_links=include_unavailable_links)
 
     if json_mode:
         output_json_payload({"status": "retried", "count": count})
@@ -1393,6 +1421,35 @@ def recent_command(
                 out_console.print(f"      [green]→ suggested for {title}[/green]")
 
 
+@app.command("board")
+def board_command(
+    relayout: bool = typer.Option(
+        False, "--relayout", help="Recompute every position (cards a person placed stay put)"
+    ),
+    json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON"),
+) -> None:
+    """Board layout for the board app: theme regions and capture cards with stable positions."""
+    from edward.services.board import board_payload, ensure_layout
+
+    try:
+        db, _ = get_services()
+        with db.transaction() as conn:
+            layout = ensure_layout(conn, relayout=relayout)
+        with db.connection() as conn:
+            payload = board_payload(conn)
+    except (typer.Exit, SystemExit):
+        raise
+    except Exception as e:
+        handle_error(f"Board layout failed: {e}", exit_code=3, as_json=json_mode)
+    payload["layout"] = layout
+    if json_mode:
+        output_json_payload(payload)
+    out_console.print(
+        f"[bold]Board:[/bold] {len(payload['cards'])} cards in {len(payload['regions'])} regions "
+        f"({layout['mode']})"
+    )
+
+
 @app.command("status")
 def status_command(
     json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON on stdout"),
@@ -1480,11 +1537,20 @@ def status_command(
             for stg, counts in proc_status["by_stage_status"].items():
                 detail = ", ".join(f"{status} {count}" for status, count in counts.items())
                 out_console.print(f"  {stg}: {detail}")
+        if proc_status["skipped"].get("attachment-ocr"):
+            out_console.print(
+                f"  OCR skipped (no usable text): {proc_status['skipped']['attachment-ocr']}"
+            )
         if proc_status["failure_reasons"]:
             out_console.print("Failed jobs by reason:")
             for stg, reasons in proc_status["failure_reasons"].items():
                 detail = ", ".join(f"{reason} {count}" for reason, count in reasons.items())
                 out_console.print(f"  {stg}: {detail}")
+        if proc_status["link_failures"]:
+            out_console.print("Linked pages needing attention:")
+            for state, reasons in proc_status["link_failures"].items():
+                detail = ", ".join(f"{reason} {count}" for reason, count in reasons.items())
+                out_console.print(f"  {state}: {detail}")
         out_console.print("\nCorpus:")
         out_console.print(f"  Captures:    {cap_count}")
         out_console.print(f"  Resources:   {res_count}")
@@ -1829,6 +1895,47 @@ def ask_command(
             out_console.print("\nCitations: " + ", ".join(ans["citations"]), markup=False)
 
 
+@app.command("repair-link-jobs")
+def repair_link_jobs_command(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without changing job states"),
+    json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON on stdout"),
+) -> None:
+    """Apply link retry rules to old jobs; preserve every bookmark and diagnostic."""
+    from edward.services.processor import reconcile_link_jobs
+
+    try:
+        db, blob_store = get_services()
+        with db.transaction() as conn:
+            result = reconcile_link_jobs(conn, blob_store, dry_run=dry_run)
+    except Exception as exc:
+        handle_error(str(exc), as_json=json_mode)
+    if json_mode:
+        output_json_payload(result)
+    out_console.print(result)
+
+
+@app.command("repair-ocr-jobs")
+def repair_ocr_jobs_command(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without changing job states"),
+    json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON on stdout"),
+) -> None:
+    """Mark historical no-text OCR retries as completed/skipped; keep every image."""
+    from edward.services.processor import reconcile_no_text_ocr_jobs
+
+    try:
+        db, _ = get_services()
+        with db.transaction() as conn:
+            result = reconcile_no_text_ocr_jobs(conn, dry_run=dry_run)
+    except Exception as exc:
+        handle_error(str(exc), as_json=json_mode)
+    if json_mode:
+        output_json_payload(result)
+    if dry_run:
+        out_console.print(f"No-text OCR jobs eligible for repair: {result['matched']}")
+    else:
+        out_console.print(f"No-text OCR jobs marked completed/skipped: {result['repaired']}")
+
+
 @app.command("repair-titles")
 def repair_titles_command(
     json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON on stdout"),
@@ -2008,15 +2115,28 @@ def repair_threads_command(
         handle_error(str(e), exit_code=1, as_json=json_mode)
         return
 
+    if result.get("rate_limited"):
+        err_console.print(
+            f"[yellow]Stopped early at post {result['stopped_at']}: X is rate limiting "
+            "`bird thread` (HTTP 429). Posts after it were not checked; run again later.[/yellow]"
+        )
+    if result.get("lookup_failed"):
+        err_console.print(
+            f"[yellow]{result['lookup_failed']} post(s) could not be checked because "
+            "`bird thread` failed; they were left unchanged.[/yellow]"
+        )
+
     if json_mode:
         output_json_payload(result)
         return
 
     dry_prefix = "[DRY RUN] " if dry_run else ""
+    status = "stopped early" if result.get("rate_limited") else "complete!"
     print(
-        f"{dry_prefix}Thread repair complete! (checked: {result['captures_checked']}, "
+        f"{dry_prefix}Thread repair {status} (checked: {result['captures_checked']}, "
         f"threads found: {result['threads_found']}, expanded: {result['threads_expanded']}, "
-        f"media attached: {result['media_attached']}, linked URLs queued: {result['linked_urls_queued']})"
+        f"media attached: {result['media_attached']}, linked URLs queued: {result['linked_urls_queued']}, "
+        f"lookup failures: {result['lookup_failed']})"
     )
     for detail in result["details"][:10]:
         print(f"  • {detail['tweet_id']} ({detail['thread_length']} tweets): {detail['new_title']}")

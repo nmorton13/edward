@@ -2,6 +2,7 @@
 
 import hashlib
 import ipaddress
+import re
 import socket
 import time
 from collections.abc import Iterable
@@ -32,6 +33,47 @@ class NetworkError(Exception):
     pass
 
 
+class HTTPFetchError(NetworkError):
+    """An HTTP failure with enough metadata to choose a retry policy."""
+
+    def __init__(self, status_code: int, retry_after: float | None = None):
+        super().__init__(f"HTTP fetch returned error status {status_code}")
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+def link_failure_reason(error: str) -> tuple[str, bool] | None:
+    """Classify current and historical page-fetch diagnostics; unknowns stay unknown."""
+    match = re.search(r"(?:error status|returned (?:unexpected )?status) (\d{3})", error)
+    if match:
+        status = int(match.group(1))
+        if status in (401, 403, 407):
+            return "access-denied", False
+        if status in (404, 410):
+            return "not-found", False
+        if status == 429:
+            return "rate-limited", True
+        if status in (408, 425) or 500 <= status < 600 and status not in (501, 505):
+            return "temporary-http-error", True
+        return "http-error", False
+    lowered = error.lower()
+    if "exceeds limit" in lowered:
+        return "response-too-large", False
+    if "certificate_verify_failed" in lowered or "certificate verify failed" in lowered:
+        return "certificate-error", False
+    if "failed to resolve hostname" in lowered or "no ip addresses resolved" in lowered:
+        return "dns-error", True
+    if "blocked" in lowered or "missing or invalid hostname" in lowered:
+        return "unsafe-url", False
+    if "redirect limit" in lowered or "without location header" in lowered:
+        return "redirect-error", False
+    if "timed out" in lowered or "timeout" in lowered:
+        return "timeout", True
+    if "http request failed" in lowered:
+        return "connection-error", True
+    return None
+
+
 class SSRFError(NetworkError):
     """Raised when a URL targets a private, loopback, or metadata address."""
 
@@ -59,6 +101,7 @@ class FetchResult:
     body: bytes
     content_hash: str
     elapsed_seconds: float
+    retry_after: str | None = None
 
 
 FetchedResource = FetchResult
@@ -291,6 +334,7 @@ def safe_fetch_url(
                         body=body,
                         content_hash=content_hash,
                         elapsed_seconds=elapsed,
+                        retry_after=response.headers.get("retry-after"),
                     )
             except (SSRFError, ResponseTooLargeError, NetworkError):
                 raise

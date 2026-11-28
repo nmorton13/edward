@@ -56,6 +56,7 @@ def test_migration_restores_missing_resource_identity_key(tmp_path: Path):
         "006_summary_source.sql",
         "007_themes.sql",
         "008_project_matches.sql",
+        "009_board_layout.sql",
     ]
     with db.connection() as conn:
         keys = {
