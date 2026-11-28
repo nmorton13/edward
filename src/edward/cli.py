@@ -2080,12 +2080,20 @@ def repair_chunks_command(
 
 @app.command("repair-threads")
 def repair_threads_command(
-    limit: int | None = typer.Option(None, "--limit", help="Maximum X captures to inspect"),
+    limit: int | None = typer.Option(
+        None, "--limit", help="Maximum posts to look up with `bird thread`"
+    ),
     dry_run: bool = typer.Option(
         False, "--dry-run", help="Report thread expansion candidates without updating"
     ),
     force: bool = typer.Option(
-        False, "--force", help="Re-check posts that were already unrolled as threads"
+        False, "--force", help="Re-check posts already looked up or unrolled as threads"
+    ),
+    delay: float | None = typer.Option(
+        None,
+        "--delay",
+        min=0.0,
+        help="Seconds between `bird thread` lookups (default: EDWARD_X_THREAD_DELAY or 5)",
     ),
     json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON on stdout"),
 ) -> None:
@@ -2093,7 +2101,8 @@ def repair_threads_command(
 
     Uses `bird thread` to discover author self-reply chains, stitches their text,
     updates clean text and search projections, downloads thread images as attachments,
-    and queues any linked URLs across the thread.
+    and queues any linked URLs across the thread. Posts already looked up are skipped,
+    so each run continues where the last one stopped.
     """
     from edward.services.source_adapters import repair_x_threads
 
@@ -2110,6 +2119,7 @@ def repair_threads_command(
             dry_run=dry_run,
             force=force,
             on_progress=progress if not json_mode else None,
+            delay=delay,
         )
     except Exception as e:
         handle_error(str(e), exit_code=1, as_json=json_mode)
@@ -2133,7 +2143,8 @@ def repair_threads_command(
     dry_prefix = "[DRY RUN] " if dry_run else ""
     status = "stopped early" if result.get("rate_limited") else "complete!"
     print(
-        f"{dry_prefix}Thread repair {status} (checked: {result['captures_checked']}, "
+        f"{dry_prefix}Thread repair {status} (looked up: {result['lookups']}, "
+        f"skipped as already checked: {result['skipped_already_checked']}, "
         f"threads found: {result['threads_found']}, expanded: {result['threads_expanded']}, "
         f"media attached: {result['media_attached']}, linked URLs queued: {result['linked_urls_queued']}, "
         f"lookup failures: {result['lookup_failed']})"

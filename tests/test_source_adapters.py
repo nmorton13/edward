@@ -524,3 +524,138 @@ def test_unroll_x_thread_non_strict_still_swallows_errors(monkeypatch):
     assert adapters._unroll_x_thread("600") == []
     with pytest.raises(adapters.SourceRateLimitError):
         adapters._unroll_x_thread("600", strict=True)
+
+
+def _thread_checks(test_db):
+    with test_db.connection() as conn:
+        return {
+            row["tweet_id"]: row["outcome"]
+            for row in conn.execute("SELECT tweet_id, outcome FROM x_thread_checks")
+        }
+
+
+def test_repair_x_threads_skips_posts_already_checked(test_db, test_blob_store, monkeypatch):
+    """A second run does not spend lookups on posts the first run found to be single."""
+    _seed_single_tweet_captures(test_db, ["700", "701"])
+    calls = []
+
+    def fake_run_tool(args, **_kw):
+        calls.append(args[2])
+        return SubprocessResult(0, json.dumps([{"id": args[2], "text": "solo"}]), "", 0.01)
+
+    monkeypatch.setattr(adapters, "is_tool_available", lambda name: name == "bird")
+    monkeypatch.setattr(adapters, "run_tool", fake_run_tool)
+
+    first = adapters.repair_x_threads(test_db, test_blob_store)
+    assert first["lookups"] == 2
+    assert _thread_checks(test_db) == {"700": "single", "701": "single"}
+
+    second = adapters.repair_x_threads(test_db, test_blob_store)
+    assert second["lookups"] == 0
+    assert second["skipped_already_checked"] == 2
+    assert len(calls) == 2
+
+    forced = adapters.repair_x_threads(test_db, test_blob_store, force=True)
+    assert forced["lookups"] == 2
+
+
+def test_repair_x_threads_failed_and_dry_run_lookups_are_not_recorded(
+    test_db, test_blob_store, monkeypatch
+):
+    """Only successful, non-dry-run lookups mark a post as checked."""
+    _seed_single_tweet_captures(test_db, ["710"])
+    monkeypatch.setattr(adapters, "is_tool_available", lambda name: name == "bird")
+    monkeypatch.setattr(
+        adapters, "run_tool", lambda args, **_kw: SubprocessResult(1, "", "HTTP 404", 0.01)
+    )
+    adapters.repair_x_threads(test_db, test_blob_store)
+    assert _thread_checks(test_db) == {}
+
+    monkeypatch.setattr(
+        adapters,
+        "run_tool",
+        lambda args, **_kw: SubprocessResult(0, json.dumps([{"id": "710"}]), "", 0.01),
+    )
+    adapters.repair_x_threads(test_db, test_blob_store, dry_run=True)
+    assert _thread_checks(test_db) == {}
+
+
+def test_repair_x_threads_limit_counts_lookups_not_skips(test_db, test_blob_store, monkeypatch):
+    """--limit caps bird lookups, so already-checked posts do not use it up."""
+    _seed_single_tweet_captures(test_db, ["720", "721", "722"])
+    monkeypatch.setattr(adapters, "is_tool_available", lambda name: name == "bird")
+    monkeypatch.setattr(
+        adapters,
+        "run_tool",
+        lambda args, **_kw: SubprocessResult(0, json.dumps([{"id": args[2]}]), "", 0.01),
+    )
+    first = adapters.repair_x_threads(test_db, test_blob_store, limit=1)
+    assert first["lookups"] == 1
+    second = adapters.repair_x_threads(test_db, test_blob_store, limit=1)
+    assert second["lookups"] == 1
+    assert second["skipped_already_checked"] == 1
+    assert len(_thread_checks(test_db)) == 2
+
+
+def test_x_sync_records_thread_check_only_on_successful_lookup(
+    test_db, test_blob_store, monkeypatch
+):
+    def bookmark(tweet_id):
+        return {
+            "account_id": "acct",
+            "tweet_id": tweet_id,
+            "collected_at": "2026-01-01T00:00:00Z",
+            "source": "sync",
+            "author_handle": "writer",
+            "author_name": "Writer",
+            "published_at": "2025-12-31T00:00:00Z",
+            "text": f"Post {tweet_id}",
+            "entities_json": "{}",
+            "media_json": "[]",
+            "deleted_at": None,
+        }
+
+    monkeypatch.setattr(
+        adapters, "_read_birdclaw_bookmarks", lambda: [bookmark("800"), bookmark("801")]
+    )
+    monkeypatch.setattr(adapters, "is_tool_available", lambda name: name == "bird")
+
+    def fake_run_tool(args, **_kw):
+        if args[1] == "thread" and args[2] == "800":
+            return SubprocessResult(0, json.dumps([{"id": "800", "text": "Post 800"}]), "", 0.01)
+        if args[1] == "thread":
+            return SubprocessResult(1, "", "HTTP 429: Rate limit exceeded", 0.01)
+        return SubprocessResult(1, "", "reader unavailable", 0.01)
+
+    monkeypatch.setattr(adapters, "run_tool", fake_run_tool)
+    result = adapters.sync_x_bookmarks(test_db, test_blob_store, limit=None)
+    assert result["captured"] == 2
+    assert _thread_checks(test_db) == {"800": "single"}
+
+
+def test_thread_lookups_are_paced(monkeypatch):
+    clock = [100.0]
+    sleeps = []
+    monkeypatch.setattr(adapters.time, "monotonic", lambda: clock[0])
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(adapters.time, "sleep", fake_sleep)
+    monkeypatch.setattr(adapters, "_last_thread_lookup", None)
+
+    adapters._pace_thread_lookup(5.0)
+    clock[0] += 2.0
+    adapters._pace_thread_lookup(5.0)
+    adapters._pace_thread_lookup(0.0)
+    assert sleeps == [3.0]
+
+
+def test_thread_lookup_delay_env(monkeypatch):
+    monkeypatch.setenv("EDWARD_X_THREAD_DELAY", "2.5")
+    assert adapters.thread_lookup_delay() == 2.5
+    monkeypatch.setenv("EDWARD_X_THREAD_DELAY", "nonsense")
+    assert adapters.thread_lookup_delay() == adapters.DEFAULT_THREAD_LOOKUP_DELAY
+    monkeypatch.delenv("EDWARD_X_THREAD_DELAY")
+    assert adapters.thread_lookup_delay() == adapters.DEFAULT_THREAD_LOOKUP_DELAY
