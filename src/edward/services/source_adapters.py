@@ -47,6 +47,13 @@ class SourceAdapterError(Exception):
     """Raised when a source cannot be read completely and safely."""
 
 
+class SourceRateLimitError(SourceAdapterError):
+    """Raised when a reader tool reports that the upstream service is rate limiting (HTTP 429)."""
+
+
+_RATE_LIMIT_PATTERN = re.compile(r"\b429\b|rate limit", re.IGNORECASE)
+
+
 def _json_object(raw: str, tool_name: str) -> Any:
     try:
         return json.loads(raw)
@@ -61,6 +68,8 @@ def _run_json_tool(args: list[str], tool_name: str, *, allow_plain_text: bool = 
         raise SourceAdapterError(str(exc)) from exc
     if result.exit_code != 0:
         message = result.stderr.strip() or f"{tool_name} exited with code {result.exit_code}"
+        if _RATE_LIMIT_PATTERN.search(message):
+            raise SourceRateLimitError(message)
         raise SourceAdapterError(message)
     if not result.stdout.strip():
         raise SourceAdapterError(f"{tool_name} returned no output")
@@ -256,13 +265,16 @@ def _extract_author_thread(
     return chain
 
 
-def _unroll_x_thread(tweet_id: str) -> list[dict[str, Any]]:
+def _unroll_x_thread(tweet_id: str, *, strict: bool = False) -> list[dict[str, Any]]:
     """Unroll an author's self-reply thread via bird thread --json.
 
     If bird is available, fetches the conversation containing tweet_id and follows
     the author's self-reply chain up to root and down to leaf.
     Returns the linear list of tweets in chronological order.
-    Returns [] if not a thread, tool unavailable, or on failure.
+    Returns [] if not a thread or the tool is unavailable. Lookup failures also
+    return [] unless ``strict`` is set, in which case they raise
+    ``SourceAdapterError`` (``SourceRateLimitError`` for HTTP 429) so callers can
+    tell "not a thread" apart from "could not check".
     """
     if not is_tool_available("bird"):
         return []
@@ -273,6 +285,10 @@ def _unroll_x_thread(tweet_id: str) -> list[dict[str, Any]]:
         chain = _extract_author_thread(payload, tweet_id)
         return chain if len(chain) >= 2 else []
     except Exception as exc:
+        if strict:
+            if isinstance(exc, SourceAdapterError):
+                raise
+            raise SourceAdapterError(str(exc)) from exc
         logger.debug("Failed to unroll X thread %s: %s", tweet_id, exc)
         return []
 
@@ -1281,6 +1297,10 @@ def repair_x_threads(
         "threads_expanded": 0,
         "media_attached": 0,
         "linked_urls_queued": 0,
+        "lookup_failed": 0,
+        "rate_limited": 0,
+        "stopped_at": None,
+        "lookup_errors": [],
         "dry_run": dry_run,
         "details": [],
     }
@@ -1305,7 +1325,18 @@ def repair_x_threads(
         if on_progress:
             on_progress(idx, total_to_check, f"Checking post {tweet_id}")
 
-        chain = _unroll_x_thread(tweet_id)
+        try:
+            chain = _unroll_x_thread(tweet_id, strict=True)
+        except SourceRateLimitError as exc:
+            # Every later lookup would fail the same way, and "no thread" would be a lie.
+            result["rate_limited"] = 1
+            result["stopped_at"] = tweet_id
+            result["lookup_errors"].append({"tweet_id": tweet_id, "error": str(exc)[:200]})
+            break
+        except SourceAdapterError as exc:
+            result["lookup_failed"] += 1
+            result["lookup_errors"].append({"tweet_id": tweet_id, "error": str(exc)[:200]})
+            continue
         if len(chain) < 2:
             continue
 

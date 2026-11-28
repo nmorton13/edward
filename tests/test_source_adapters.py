@@ -447,3 +447,80 @@ def test_repair_x_threads_command(test_db, test_blob_store, monkeypatch):
         assert (
             "Part 1 of the grand theory\n\n---\n\nPart 2 of the grand theory" == res["clean_text"]
         )
+
+
+def _seed_single_tweet_captures(test_db, tweet_ids):
+    with test_db.transaction() as conn:
+        for tweet_id in tweet_ids:
+            captured = capture_item(
+                conn,
+                CaptureInput(
+                    url=f"https://x.com/i/status/{tweet_id}",
+                    origin_namespace="x",
+                    origin_id=tweet_id,
+                    collection_channel="birdclaw",
+                    collector="test",
+                    acquisition_method="test",
+                ),
+            )
+            adapters.store_resource_content(
+                conn, captured["resource_id"], f"Post {tweet_id}", extractor="bird"
+            )
+
+
+def test_repair_x_threads_stops_on_rate_limit(test_db, test_blob_store, monkeypatch):
+    """A 429 from bird thread stops the run and is reported, not counted as 'no thread'."""
+    _seed_single_tweet_captures(test_db, ["400", "401", "402"])
+    calls = []
+
+    def fake_run_tool(args, **_kw):
+        calls.append(args[2])
+        return SubprocessResult(1, "", "❌ Failed to fetch thread: HTTP 429: <!doctype html>", 0.01)
+
+    monkeypatch.setattr(adapters, "is_tool_available", lambda name: name == "bird")
+    monkeypatch.setattr(adapters, "run_tool", fake_run_tool)
+    monkeypatch.setattr("edward.cli.get_services", lambda: (test_db, test_blob_store))
+
+    result = CliRunner().invoke(app, ["repair-threads", "--dry-run", "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["rate_limited"] == 1
+    assert data["stopped_at"] == calls[0]
+    assert len(calls) == 1, "should stop after the first rate-limited lookup"
+    assert data["threads_found"] == 0
+    assert "429" in data["lookup_errors"][0]["error"]
+    assert "rate limiting" in result.stderr
+
+
+def test_repair_x_threads_counts_lookup_failures(test_db, test_blob_store, monkeypatch):
+    """Non-rate-limit bird failures are counted and the scan continues."""
+    _seed_single_tweet_captures(test_db, ["500", "501"])
+
+    monkeypatch.setattr(adapters, "is_tool_available", lambda name: name == "bird")
+    monkeypatch.setattr(
+        adapters,
+        "run_tool",
+        lambda args, **_kw: SubprocessResult(1, "", "❌ Failed to fetch thread: HTTP 404", 0.01),
+    )
+    monkeypatch.setattr("edward.cli.get_services", lambda: (test_db, test_blob_store))
+
+    result = CliRunner().invoke(app, ["repair-threads", "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.stdout)
+    assert data["rate_limited"] == 0
+    assert data["lookup_failed"] == 2
+    assert data["threads_expanded"] == 0
+    assert "could not be checked" in result.stderr
+
+
+def test_unroll_x_thread_non_strict_still_swallows_errors(monkeypatch):
+    """The sync path keeps treating lookup failures as 'not a thread'."""
+    monkeypatch.setattr(adapters, "is_tool_available", lambda name: name == "bird")
+    monkeypatch.setattr(
+        adapters,
+        "run_tool",
+        lambda args, **_kw: SubprocessResult(1, "", "HTTP 429: Rate limit exceeded", 0.01),
+    )
+    assert adapters._unroll_x_thread("600") == []
+    with pytest.raises(adapters.SourceRateLimitError):
+        adapters._unroll_x_thread("600", strict=True)

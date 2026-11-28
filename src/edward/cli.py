@@ -2115,15 +2115,28 @@ def repair_threads_command(
         handle_error(str(e), exit_code=1, as_json=json_mode)
         return
 
+    if result.get("rate_limited"):
+        err_console.print(
+            f"[yellow]Stopped early at post {result['stopped_at']}: X is rate limiting "
+            "`bird thread` (HTTP 429). Posts after it were not checked; run again later.[/yellow]"
+        )
+    if result.get("lookup_failed"):
+        err_console.print(
+            f"[yellow]{result['lookup_failed']} post(s) could not be checked because "
+            "`bird thread` failed; they were left unchanged.[/yellow]"
+        )
+
     if json_mode:
         output_json_payload(result)
         return
 
     dry_prefix = "[DRY RUN] " if dry_run else ""
+    status = "stopped early" if result.get("rate_limited") else "complete!"
     print(
-        f"{dry_prefix}Thread repair complete! (checked: {result['captures_checked']}, "
+        f"{dry_prefix}Thread repair {status} (checked: {result['captures_checked']}, "
         f"threads found: {result['threads_found']}, expanded: {result['threads_expanded']}, "
-        f"media attached: {result['media_attached']}, linked URLs queued: {result['linked_urls_queued']})"
+        f"media attached: {result['media_attached']}, linked URLs queued: {result['linked_urls_queued']}, "
+        f"lookup failures: {result['lookup_failed']})"
     )
     for detail in result["details"][:10]:
         print(f"  • {detail['tweet_id']} ({detail['thread_length']} tweets): {detail['new_title']}")
