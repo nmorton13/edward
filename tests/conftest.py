@@ -36,6 +36,8 @@ def isolate_data_dir_for_tests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.delenv("EDWARD_DB_PATH", raising=False)
     monkeypatch.setenv("EDWARD_SUMMARIZER_MODE", "disabled")
     monkeypatch.setenv("EDWARD_ANSWERER_MODE", "disabled")
+    # Thread lookups are paced in production; tests must not sleep.
+    monkeypatch.setenv("EDWARD_X_THREAD_DELAY", "0")
 
 
 @pytest.fixture

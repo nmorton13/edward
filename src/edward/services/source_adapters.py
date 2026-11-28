@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -265,7 +266,52 @@ def _extract_author_thread(
     return chain
 
 
-def _unroll_x_thread(tweet_id: str, *, strict: bool = False) -> list[dict[str, Any]]:
+DEFAULT_THREAD_LOOKUP_DELAY = 5.0
+_last_thread_lookup: float | None = None
+
+
+def thread_lookup_delay() -> float:
+    """Seconds to leave between `bird thread` calls (EDWARD_X_THREAD_DELAY, default 5)."""
+    raw = os.environ.get("EDWARD_X_THREAD_DELAY")
+    if raw is None or not raw.strip():
+        return DEFAULT_THREAD_LOOKUP_DELAY
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("Ignoring invalid EDWARD_X_THREAD_DELAY=%r", raw)
+        return DEFAULT_THREAD_LOOKUP_DELAY
+    return max(value, 0.0)
+
+
+def _pace_thread_lookup(delay: float | None = None) -> None:
+    """Space `bird thread` calls out so a run lasts longer before X rate limits it.
+
+    X does not publish this limit and bird reports no Retry-After, so the pause is a
+    fixed minimum interval between calls in this process.
+    """
+    global _last_thread_lookup
+    wait = thread_lookup_delay() if delay is None else max(delay, 0.0)
+    if _last_thread_lookup is not None and wait > 0:
+        remaining = _last_thread_lookup + wait - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+    _last_thread_lookup = time.monotonic()
+
+
+def _record_thread_check(conn: sqlite3.Connection, tweet_id: str, outcome: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO x_thread_checks (tweet_id, outcome, checked_at) VALUES (?, ?, ?)
+        ON CONFLICT(tweet_id) DO UPDATE SET
+            outcome = excluded.outcome, checked_at = excluded.checked_at;
+        """,
+        (tweet_id, outcome, datetime.datetime.now(datetime.UTC).isoformat()),
+    )
+
+
+def _unroll_x_thread(
+    tweet_id: str, *, strict: bool = False, delay: float | None = None
+) -> list[dict[str, Any]]:
     """Unroll an author's self-reply thread via bird thread --json.
 
     If bird is available, fetches the conversation containing tweet_id and follows
@@ -274,11 +320,17 @@ def _unroll_x_thread(tweet_id: str, *, strict: bool = False) -> list[dict[str, A
     Returns [] if not a thread or the tool is unavailable. Lookup failures also
     return [] unless ``strict`` is set, in which case they raise
     ``SourceAdapterError`` (``SourceRateLimitError`` for HTTP 429) so callers can
-    tell "not a thread" apart from "could not check".
+    tell "not a thread" apart from "could not check". In strict mode a missing
+    bird is also an error, because nothing was checked.
+
+    Calls are paced by ``delay`` seconds (default ``thread_lookup_delay()``).
     """
     if not is_tool_available("bird"):
+        if strict:
+            raise SourceAdapterError("bird CLI is required for thread unrolling")
         return []
     try:
+        _pace_thread_lookup(delay)
         payload = _run_json_tool(["bird", "thread", tweet_id, "--json"], "bird thread")
         if not isinstance(payload, list) or len(payload) < 2:
             return []
@@ -715,7 +767,14 @@ def sync_x_bookmarks(
         }
 
         post_url = f"https://x.com/i/status/{tweet_id}"
-        thread_chain = _unroll_x_thread(tweet_id)
+        thread_checked = False
+        try:
+            thread_chain = _unroll_x_thread(tweet_id, strict=True)
+            thread_checked = True
+        except SourceAdapterError as exc:
+            # Fall back to the single post; leave it unchecked so repair-threads retries it.
+            logger.debug("Thread lookup failed for X post %s: %s", tweet_id, exc)
+            thread_chain = []
         is_thread = len(thread_chain) >= 2
         reader_error = None
         if is_thread:
@@ -781,6 +840,8 @@ def sync_x_bookmarks(
             )
             if not captured["resource_id"]:
                 raise SourceAdapterError(f"Edward did not create an X resource for post {tweet_id}")
+            if thread_checked:
+                _record_thread_check(conn, tweet_id, "thread" if is_thread else "single")
 
             content_hash, _blob_path = blob_store.store_bytes(payload_bytes)
             conn.execute(
@@ -1266,8 +1327,15 @@ def repair_x_threads(
     dry_run: bool = False,
     force: bool = False,
     on_progress: Any = None,
+    delay: float | None = None,
 ) -> dict[str, Any]:
-    """Scan existing X bookmarks, unroll threads using bird thread, and update resources."""
+    """Scan existing X bookmarks, unroll threads using bird thread, and update resources.
+
+    Posts already looked up (recorded in ``x_thread_checks``) or already unrolled are
+    skipped unless ``force``, so repeated runs move on to posts not yet checked.
+    ``limit`` caps the number of ``bird thread`` lookups, not the posts scanned.
+    Lookups are paced by ``delay`` seconds (default ``thread_lookup_delay()``).
+    """
     from edward.services.embed import store_resource_chunks
 
     if not is_tool_available("bird"):
@@ -1290,9 +1358,14 @@ def repair_x_threads(
             ORDER BY c.created_at DESC;
             """
         ).fetchall()
+        already_checked = {
+            row[0] for row in conn.execute("SELECT tweet_id FROM x_thread_checks;").fetchall()
+        }
 
     result: dict[str, Any] = {
         "captures_checked": 0,
+        "lookups": 0,
+        "skipped_already_checked": 0,
         "threads_found": 0,
         "threads_expanded": 0,
         "media_attached": 0,
@@ -1305,19 +1378,21 @@ def repair_x_threads(
         "details": [],
     }
 
-    selected = rows if limit is None else rows[:limit]
-    total_to_check = len(selected)
+    total_to_check = len(rows)
     seen_tweet_ids: set[str] = set()
 
-    for idx, row in enumerate(selected, start=1):
+    for idx, row in enumerate(rows, start=1):
         tweet_id = str(row["tweet_id"])
         if tweet_id in seen_tweet_ids:
             continue
         seen_tweet_ids.add(tweet_id)
         result["captures_checked"] += 1
 
-        if not force and row["extractor"] == "bird-thread":
+        if not force and (row["extractor"] == "bird-thread" or tweet_id in already_checked):
+            result["skipped_already_checked"] += 1
             continue
+        if limit is not None and result["lookups"] >= limit:
+            break
 
         resource_id = row["resource_id"]
         current_text = row["clean_text"] or ""
@@ -1325,8 +1400,9 @@ def repair_x_threads(
         if on_progress:
             on_progress(idx, total_to_check, f"Checking post {tweet_id}")
 
+        result["lookups"] += 1
         try:
-            chain = _unroll_x_thread(tweet_id, strict=True)
+            chain = _unroll_x_thread(tweet_id, strict=True, delay=delay)
         except SourceRateLimitError as exc:
             # Every later lookup would fail the same way, and "no thread" would be a lie.
             result["rate_limited"] = 1
@@ -1338,11 +1414,17 @@ def repair_x_threads(
             result["lookup_errors"].append({"tweet_id": tweet_id, "error": str(exc)[:200]})
             continue
         if len(chain) < 2:
+            if not dry_run:
+                with database.transaction() as conn:
+                    _record_thread_check(conn, tweet_id, "single")
             continue
 
         result["threads_found"] += 1
         new_text = _format_thread_text(chain)
         if len(new_text) <= len(current_text) and "\n\n---\n\n" in current_text:
+            if not dry_run:
+                with database.transaction() as conn:
+                    _record_thread_check(conn, tweet_id, "thread")
             continue
 
         new_title = derive_post_title(
@@ -1387,6 +1469,7 @@ def repair_x_threads(
                 resource_content_id=content_id,
                 text=new_text,
             )
+            _record_thread_check(conn, tweet_id, "thread")
             if new_title:
                 conn.execute(
                     "UPDATE resources SET title = ?, updated_at = ? WHERE id = ?;",
