@@ -765,95 +765,103 @@ def _perform_job_work(
     elif stage == "embed":
         from edward.services.embed import (
             chunk_markdown_text,
-            generate_embedding,
+            generate_embeddings_batch,
             get_configured_embedding_model,
         )
 
         text = context.get("text", "")
         target_model = get_configured_embedding_model()
+        standalone_capture = not job.get("resource_id") and job.get("capture_id")
+        if standalone_capture and not text:
+            return {
+                "status": "failed",
+                "error": "Capture has no text or extracted resources to embed",
+                "capture_id": job.get("capture_id"),
+            }
 
         # 1. Structural text chunking outside transaction
         chunks = chunk_markdown_text(text) if text else []
         existing_emb_map = context.get("existing_embeddings") or {}
 
-        # 2. Compute embeddings for chunks outside transaction
-        chunk_embeddings: list[dict[str, Any]] = []
-        for c in chunks:
-            c_text = c.get("text", "")
-            if c_text:
-                c_hash = hashlib.sha256(c_text.encode("utf-8")).hexdigest()
-                cached = existing_emb_map.get(("resource_chunk", c_hash))
-                if cached and cached["model"] == target_model:
-                    vec, actual_m = cached["vector"], cached["model"]
-                else:
-                    vec, actual_m = generate_embedding(c_text, model=target_model)
-                chunk_embeddings.append(
-                    {
-                        "chunk": c,
-                        "vector": vec,
-                        "model": actual_m,
-                    }
-                )
+        # 2. Resolve each needed vector from the cache, queueing misses so the
+        # model runs once over all of them instead of once per text.
+        slots: list[tuple[list[float], str] | None] = []
+        misses: list[tuple[int, str]] = []
 
-        # 3. Compute top-level resource embedding outside transaction
-        resource_embedding: dict[str, Any] | None = None
+        def _slot(owner_key: Any, slot_text: str) -> int:
+            slot_hash = hashlib.sha256(slot_text.encode("utf-8")).hexdigest()
+            cached = existing_emb_map.get((owner_key, slot_hash))
+            index = len(slots)
+            if cached and cached["model"] == target_model:
+                slots.append((cached["vector"], cached["model"]))
+            else:
+                slots.append(None)
+                misses.append((index, slot_text))
+            return index
+
+        chunk_slots = [(c, _slot("resource_chunk", c["text"])) for c in chunks if c.get("text")]
+
+        resource_slot: tuple[str, int] | None = None
         if text and job.get("resource_id"):
             doc_text = text[:1500]
-            doc_hash = hashlib.sha256(doc_text.encode("utf-8")).hexdigest()
-            cached = existing_emb_map.get((job.get("resource_id"), doc_hash))
-            if cached and cached["model"] == target_model:
-                res_vec, res_m = cached["vector"], cached["model"]
-            else:
-                res_vec, res_m = generate_embedding(doc_text, model=target_model)
-            resource_embedding = {
-                "vector": res_vec,
-                "model": res_m,
+            resource_slot = (doc_text, _slot(job.get("resource_id"), doc_text))
+
+        finding_slots = [
+            (f, _slot(f["id"], f["statement"]))
+            for f in context.get("findings", [])
+            if f["statement"]
+        ]
+
+        capture_slot: tuple[str, int] | None = None
+        if standalone_capture:
+            doc_text = text[:1500]
+            capture_slot = (doc_text, _slot(job.get("capture_id"), doc_text))
+
+        # 3. One batched model call for every cache miss, outside the transaction
+        if misses:
+            batch = generate_embeddings_batch([t for _, t in misses], model=target_model)
+            for (index, _), result in zip(misses, batch, strict=True):
+                slots[index] = result
+
+        def _vector(index: int) -> tuple[list[float], str]:
+            resolved = slots[index]
+            if resolved is None:
+                raise RuntimeError("Embedding batch left a text without a vector")
+            return resolved
+
+        chunk_embeddings: list[dict[str, Any]] = []
+        for c, index in chunk_slots:
+            vec, actual_m = _vector(index)
+            chunk_embeddings.append({"chunk": c, "vector": vec, "model": actual_m})
+
+        resource_embedding: dict[str, Any] | None = None
+        if resource_slot:
+            doc_text, index = resource_slot
+            res_vec, res_m = _vector(index)
+            resource_embedding = {"vector": res_vec, "model": res_m, "text": doc_text}
+
+        finding_embeddings: list[dict[str, Any]] = []
+        for f, index in finding_slots:
+            f_vec, f_m = _vector(index)
+            finding_embeddings.append(
+                {
+                    "finding_id": f["id"],
+                    "vector": f_vec,
+                    "model": f_m,
+                    "text": f["statement"],
+                }
+            )
+
+        capture_embedding: dict[str, Any] | None = None
+        if capture_slot:
+            doc_text, index = capture_slot
+            cap_vec, cap_m = _vector(index)
+            capture_embedding = {
+                "capture_id": job.get("capture_id"),
+                "vector": cap_vec,
+                "model": cap_m,
                 "text": doc_text,
             }
-
-        # 4. Compute finding embeddings outside the write transaction using the same model
-        finding_embeddings: list[dict[str, Any]] = []
-        for f in context.get("findings", []):
-            f_text = f["statement"]
-            if f_text:
-                f_hash = hashlib.sha256(f_text.encode("utf-8")).hexdigest()
-                cached = existing_emb_map.get((f["id"], f_hash))
-                if cached and cached["model"] == target_model:
-                    f_vec, f_m = cached["vector"], cached["model"]
-                else:
-                    f_vec, f_m = generate_embedding(f_text, model=target_model)
-                finding_embeddings.append(
-                    {
-                        "finding_id": f["id"],
-                        "vector": f_vec,
-                        "model": f_m,
-                        "text": f_text,
-                    }
-                )
-
-        # 5. If standalone capture, compute capture embedding outside transaction
-        capture_embedding: dict[str, Any] | None = None
-        if not job.get("resource_id") and job.get("capture_id"):
-            if text:
-                doc_text = text[:1500]
-                doc_hash = hashlib.sha256(doc_text.encode("utf-8")).hexdigest()
-                cached = existing_emb_map.get((job.get("capture_id"), doc_hash))
-                if cached and cached["model"] == target_model:
-                    cap_vec, cap_m = cached["vector"], cached["model"]
-                else:
-                    cap_vec, cap_m = generate_embedding(doc_text, model=target_model)
-                capture_embedding = {
-                    "capture_id": job.get("capture_id"),
-                    "vector": cap_vec,
-                    "model": cap_m,
-                    "text": doc_text,
-                }
-            else:
-                return {
-                    "status": "failed",
-                    "error": "Capture has no text or extracted resources to embed",
-                    "capture_id": job.get("capture_id"),
-                }
 
         return {
             "status": "completed",
