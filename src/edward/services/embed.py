@@ -317,6 +317,38 @@ def generate_embedding(
     return [float(value) for value in vector], resolved_model
 
 
+# Texts per ONNX forward pass; caps peak memory when a long PDF yields many chunks.
+EMBED_BATCH_SIZE = 32
+
+
+def generate_embeddings_batch(
+    texts: list[str], model: str | None = None, *, is_query: bool = False
+) -> list[tuple[list[float], str]]:
+    """Embed several texts with one model load, returning results in input order.
+
+    Applies the same model resolution, BGE prefixes, and deterministic-v1 fallback
+    as ``generate_embedding``.
+    """
+    if not texts:
+        return []
+    resolved_model = model or get_configured_embedding_model()
+    if resolved_model == "default":
+        resolved_model = get_configured_embedding_model()
+    if resolved_model == "deterministic-v1":
+        return [(deterministic_embedding(text), resolved_model) for text in texts]
+
+    embedder = _load_local_embedding_model(resolved_model)
+    if resolved_model == DEFAULT_EMBEDDING_MODEL:
+        prefix = "query: " if is_query else "passage: "
+        texts = [f"{prefix}{text}" for text in texts]
+    vectors = list(embedder.embed(texts, batch_size=EMBED_BATCH_SIZE))
+    if len(vectors) != len(texts):
+        raise RuntimeError(
+            f"Embedding model returned {len(vectors)} vectors for {len(texts)} texts"
+        )
+    return [([float(value) for value in vector], resolved_model) for vector in vectors]
+
+
 # ---------------------------------------------------------------------------
 # 3. Vector Storage & Search
 # ---------------------------------------------------------------------------

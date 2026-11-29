@@ -6,8 +6,6 @@ import datetime
 import sqlite3
 from io import BytesIO
 
-from pypdf import PdfReader
-
 from edward.models import generate_id, make_job_key
 
 MAX_PDF_BYTES = 100 * 1024 * 1024
@@ -59,6 +57,9 @@ def extract_pdf_text(pdf_bytes: bytes) -> str:
         raise PdfExtractionError(
             f"PDF exceeds the {MAX_PDF_BYTES // (1024 * 1024)} MiB extraction limit"
         )
+
+    # pypdf costs ~26 ms to import; load it only when a PDF is extracted.
+    from pypdf import PdfReader
 
     try:
         reader = PdfReader(BytesIO(pdf_bytes), strict=False)

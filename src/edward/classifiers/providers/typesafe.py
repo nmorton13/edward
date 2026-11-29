@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from edward.services.http_pool import shared_http_client
 from edward.services.privacy import DataClass, assert_transmission_permitted
 
 logger = logging.getLogger(__name__)
@@ -102,8 +103,9 @@ class TypeSafeProvider:
             if client is not None:
                 resp = client.post(url, json=payload, headers=headers, timeout=self.timeout)
             else:
-                with httpx.Client(timeout=self.timeout) as http_client:
-                    resp = http_client.post(url, json=payload, headers=headers)
+                resp = shared_http_client().post(
+                    url, json=payload, headers=headers, timeout=self.timeout
+                )
         except httpx.TimeoutException as e:
             raise TypeSafeProviderError(f"TypeSafe request timed out: {e}") from e
         except httpx.RequestError as e:
