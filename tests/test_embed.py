@@ -393,3 +393,76 @@ def test_cli_reindex_captures(test_db: Database, monkeypatch):
             "SELECT * FROM embeddings WHERE object_type = 'capture' AND object_id = 'cap_cli_reindex';"
         ).fetchone()
         assert emb is not None
+
+
+def test_numpy_vector_search_parity_and_edge_cases(test_db: Database):
+    """NumPy similarity search matches pure-Python cosine similarity across edge cases."""
+    import numpy as np
+    import pytest
+
+    from edward.services.embed import search_vector_by_vector
+
+    rng = np.random.default_rng(123)
+    dim = 32
+    model = "parity-test-model"
+    vectors: dict[str, list[float]] = {
+        f"res_{i}": rng.standard_normal(dim).astype(np.float32).tolist() for i in range(40)
+    }
+    # Add zero-norm target and mismatched-dimension target
+    vectors["res_zero"] = [0.0] * dim
+    vectors["res_short"] = [1.0, 2.0, 3.0]
+
+    with test_db.transaction() as conn:
+        for obj_id, vec in vectors.items():
+            conn.execute(
+                """
+                INSERT INTO embeddings (
+                    id, object_type, object_id, model, dimensions,
+                    embedding_blob, input_hash, created_at
+                ) VALUES (?, 'resource', ?, ?, ?, ?, ?, '2026-01-01');
+                """,
+                (f"emb_{obj_id}", obj_id, model, len(vec), serialize_vector(vec), f"h_{obj_id}"),
+            )
+
+    query_list = rng.standard_normal(dim).astype(np.float32).tolist()
+    query_blob = serialize_vector(query_list)
+    excluded = {"res_0", "res_5"}
+
+    # Reference pure-Python scores
+    expected = []
+    for obj_id, vec in vectors.items():
+        if obj_id in excluded:
+            continue
+        expected.append((obj_id, compute_cosine_similarity(query_list, vec)))
+    expected.sort(key=lambda item: item[1], reverse=True)
+
+    with test_db.connection() as conn:
+        # Top-k < N via bytes query
+        hits_bytes = search_vector_by_vector(
+            conn, query_blob, limit=10, model=model, exclude_object_ids=excluded
+        )
+        # Top-k < N via list query
+        hits_list = search_vector_by_vector(
+            conn, query_list, limit=10, model=model, exclude_object_ids=excluded
+        )
+        assert [h["object_id"] for h in hits_bytes] == [obj_id for obj_id, _ in expected[:10]]
+        assert [h["object_id"] for h in hits_list] == [obj_id for obj_id, _ in expected[:10]]
+        for hit, (_, exp_sim) in zip(hits_bytes, expected[:10], strict=True):
+            assert hit["similarity"] == pytest.approx(exp_sim, abs=1e-5)
+
+        # limit > N returns all non-excluded items including zero-norm and mismatched-dim (score 0.0)
+        all_hits = search_vector_by_vector(
+            conn, query_blob, limit=100, model=model, exclude_object_ids=excluded
+        )
+        assert len(all_hits) == len(vectors) - len(excluded)
+        by_id = {h["object_id"]: h["similarity"] for h in all_hits}
+        assert by_id["res_zero"] == 0.0
+        assert by_id["res_short"] == 0.0
+
+        # Zero-norm query returns 0.0 similarities without NaN/crash
+        zero_hits = search_vector_by_vector(conn, [0.0] * dim, limit=5, model=model)
+        assert len(zero_hits) == 5
+        assert all(h["similarity"] == 0.0 for h in zero_hits)
+
+        # limit <= 0 returns []
+        assert search_vector_by_vector(conn, query_blob, limit=0, model=model) == []

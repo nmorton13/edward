@@ -58,6 +58,7 @@ def test_migration_restores_missing_resource_identity_key(tmp_path: Path):
         "008_project_matches.sql",
         "009_board_layout.sql",
         "010_x_thread_checks.sql",
+        "011_embeddings_model_index.sql",
     ]
     with db.connection() as conn:
         keys = {
@@ -123,6 +124,17 @@ def test_wal_and_foreign_keys(test_db: Database):
 
         mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
         assert mode.lower() == "wal", "Journal mode must be WAL"
+
+        sync_mode = conn.execute("PRAGMA synchronous;").fetchone()[0]
+        assert sync_mode == 1, "Synchronous mode must be NORMAL (1) for WAL"
+
+        cache_size = conn.execute("PRAGMA cache_size;").fetchone()[0]
+        assert cache_size == -16000, "Page cache should be tuned to 16 MB"
+
+        idx = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_embeddings_model_type';"
+        ).fetchone()
+        assert idx is not None, "Composite embeddings(model, object_type) index must exist"
 
 
 def test_atomic_migration_rollback_on_failure(tmp_path: Path):

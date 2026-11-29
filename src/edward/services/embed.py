@@ -512,6 +512,83 @@ def compute_cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     return dot / (norm_a * norm_b)
 
 
+def _score_rows_numpy(
+    rows: list[sqlite3.Row],
+    query_vec: list[float] | bytes,
+    exclude_set: set[str],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Score embedding rows against query_vec using vectorized NumPy cosine similarity."""
+    if limit <= 0 or not rows:
+        return []
+
+    eligible = [r for r in rows if r["object_id"] not in exclude_set] if exclude_set else rows
+    if not eligible:
+        return []
+
+    import numpy as np
+
+    if isinstance(query_vec, (bytes, bytearray, memoryview)):
+        query_arr = np.frombuffer(query_vec, dtype=np.float32)
+    else:
+        query_arr = np.asarray(query_vec, dtype=np.float32)
+
+    expected_dim = int(query_arr.shape[0])
+    query_norm = float(np.linalg.norm(query_arr)) if expected_dim > 0 else 0.0
+    if expected_dim == 0 or query_norm < 1e-9:
+        return [
+            {
+                "object_type": r["object_type"],
+                "object_id": r["object_id"],
+                "similarity": 0.0,
+                "embedding_id": r["id"],
+            }
+            for r in eligible[:limit]
+        ]
+
+    expected_bytes = expected_dim * 4
+    blobs: list[bytes] = []
+    matched_indices: list[int] = []
+    for idx, r in enumerate(eligible):
+        blob = r["embedding_blob"]
+        if blob is not None and len(blob) == expected_bytes:
+            blobs.append(blob)
+            matched_indices.append(idx)
+
+    n_total = len(eligible)
+    if blobs:
+        matrix = np.frombuffer(b"".join(blobs), dtype=np.float32).reshape(len(blobs), expected_dim)
+        query_unit = query_arr / np.float32(query_norm)
+        dots = matrix @ query_unit
+        norms = np.linalg.norm(matrix, axis=1)
+        matched_sims = np.zeros(len(blobs), dtype=np.float32)
+        np.divide(dots, norms, out=matched_sims, where=norms >= 1e-9)
+        if len(blobs) == n_total:
+            sims = matched_sims
+        else:
+            sims = np.zeros(n_total, dtype=np.float32)
+            sims[matched_indices] = matched_sims
+    else:
+        sims = np.zeros(n_total, dtype=np.float32)
+
+    k = min(limit, n_total)
+    if k < n_total:
+        top_idx = np.argpartition(-sims, k - 1)[:k]
+    else:
+        top_idx = np.arange(n_total)
+
+    ordered = sorted(top_idx.tolist(), key=lambda i: (-float(sims[i]), i))
+    return [
+        {
+            "object_type": eligible[i]["object_type"],
+            "object_id": eligible[i]["object_id"],
+            "similarity": float(sims[i]),
+            "embedding_id": eligible[i]["id"],
+        }
+        for i in ordered
+    ]
+
+
 def search_vector_by_vector(
     conn: sqlite3.Connection,
     query_vec: list[float] | bytes,
@@ -524,9 +601,12 @@ def search_vector_by_vector(
 ) -> list[dict[str, Any]]:
     """Search vector embeddings by cosine similarity against an existing vector.
 
-    Shares the sqlite-vec acceleration and Python/numpy fallback paths between
+    Shares the sqlite-vec acceleration and vectorized NumPy fallback paths between
     query-vector search and item-vector similarity search.
     """
+    if limit <= 0:
+        return []
+
     target_model = model if (model and model != "default") else get_configured_embedding_model()
 
     available = conn.execute(
@@ -535,19 +615,13 @@ def search_vector_by_vector(
     if not available:
         return []
 
-    if isinstance(query_vec, list):
-        query_blob = serialize_vector(query_vec)
-        vec_list = query_vec
-    else:
-        query_blob = query_vec
-        vec_list = deserialize_vector(query_vec)
-
     exclude_set = set(exclude_object_ids or [])
 
     # 1. Try sqlite-vec if loaded
     from edward.db import HAS_SQLITE_VEC
 
     if HAS_SQLITE_VEC:
+        query_blob = serialize_vector(query_vec) if isinstance(query_vec, list) else query_vec
         try:
             if filter_active_only:
                 sql = """
@@ -599,9 +673,9 @@ def search_vector_by_vector(
                 for r in rows
             ]
         except Exception as e:
-            logger.debug("sqlite-vec query failed; falling back to Python similarity: %s", e)
+            logger.debug("sqlite-vec query failed; falling back to NumPy similarity: %s", e)
 
-    # 2. Pure Python / numpy fallback
+    # 2. Vectorized NumPy fallback
     if filter_active_only:
         sql = """
             SELECT e.id, e.object_type, e.object_id, e.embedding_blob
@@ -629,24 +703,7 @@ def search_vector_by_vector(
         params.extend(allowed_types)
 
     rows = conn.execute(sql, params).fetchall()
-    scored: list[dict[str, Any]] = []
-
-    for r in rows:
-        if r["object_id"] in exclude_set:
-            continue
-        target_vec = deserialize_vector(r["embedding_blob"])
-        sim = compute_cosine_similarity(vec_list, target_vec)
-        scored.append(
-            {
-                "object_type": r["object_type"],
-                "object_id": r["object_id"],
-                "similarity": sim,
-                "embedding_id": r["id"],
-            }
-        )
-
-    scored.sort(key=lambda x: x["similarity"], reverse=True)
-    return scored[:limit]
+    return _score_rows_numpy(rows, query_vec, exclude_set, limit)
 
 
 def search_vector(
