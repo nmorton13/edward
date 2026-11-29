@@ -36,7 +36,7 @@ def test_doctor_vector_extension_reports_python_fallback(tmp_path: Path):
     else:
         assert vec["mode"] == "python-fallback"
         assert vec["available"] is False
-        assert "Pure-Python cosine similarity" in vec["detail"]
+        assert "NumPy cosine similarity" in vec["detail"]
         # The old inaccurate string must not appear
         assert "FTS5 only" not in vec["mode"]
         assert "vector-free" not in vec["mode"]
@@ -57,7 +57,7 @@ def test_doctor_vector_extension_with_vec_forced_off(tmp_path: Path, monkeypatch
 
     assert vec["available"] is False
     assert vec["mode"] == "python-fallback"
-    assert "Pure-Python cosine similarity" in vec["detail"]
+    assert "NumPy cosine similarity" in vec["detail"]
 
 
 def test_doctor_vector_extension_with_vec_forced_on(tmp_path: Path, monkeypatch):
