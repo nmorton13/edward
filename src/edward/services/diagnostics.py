@@ -114,7 +114,7 @@ def run_doctor(
         "detail": (
             "sqlite-vec native acceleration active"
             if db.has_vec
-            else "Pure-Python cosine similarity fallback active (sqlite-vec not installed)"
+            else "NumPy cosine similarity fallback active (sqlite-vec not installed)"
         ),
     }
     embedding_model = get_configured_embedding_model()
