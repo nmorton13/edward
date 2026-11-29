@@ -466,3 +466,42 @@ def test_numpy_vector_search_parity_and_edge_cases(test_db: Database):
 
         # limit <= 0 returns []
         assert search_vector_by_vector(conn, query_blob, limit=0, model=model) == []
+
+
+def test_vector_search_breaks_ties_by_object_id(test_db: Database):
+    """Identical vectors rank by object id, whatever order SQLite returns rows in."""
+    from edward.services.embed import search_vector_by_vector
+
+    model = "tie-test-model"
+    shared = [0.6, 0.8, 0.0]
+    # Inserted out of id order; res_b and res_d tie with res_a and res_c.
+    rows = [("res_d", shared), ("res_top", [0.6, 0.8, 0.01]), ("res_b", shared)]
+    rows += [("res_c", shared), ("res_a", shared), ("res_low", [0.0, 0.0, 1.0])]
+    with test_db.transaction() as conn:
+        for obj_id, vec in rows:
+            conn.execute(
+                """
+                INSERT INTO embeddings (
+                    id, object_type, object_id, model, dimensions,
+                    embedding_blob, input_hash, created_at
+                ) VALUES (?, 'resource', ?, ?, ?, ?, ?, '2026-01-01');
+                """,
+                (f"emb_{obj_id}", obj_id, model, len(vec), serialize_vector(vec), f"h_{obj_id}"),
+            )
+
+    with test_db.connection() as conn:
+        hits = search_vector_by_vector(conn, shared, limit=3, model=model, filter_active_only=False)
+        full = search_vector_by_vector(
+            conn, shared, limit=10, model=model, filter_active_only=False
+        )
+
+    # The cutoff falls inside the four-way tie: the lowest ids win it.
+    assert [h["object_id"] for h in hits] == ["res_a", "res_b", "res_c"]
+    assert [h["object_id"] for h in full] == [
+        "res_a",
+        "res_b",
+        "res_c",
+        "res_d",
+        "res_top",
+        "res_low",
+    ]

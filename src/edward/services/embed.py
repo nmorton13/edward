@@ -529,9 +529,9 @@ def _score_rows_numpy(
     import numpy as np
 
     if isinstance(query_vec, (bytes, bytearray, memoryview)):
-        query_arr = np.frombuffer(query_vec, dtype=np.float32)
+        query_arr = np.frombuffer(query_vec, dtype=np.float32).astype(np.float64)
     else:
-        query_arr = np.asarray(query_vec, dtype=np.float32)
+        query_arr = np.asarray(query_vec, dtype=np.float64)
 
     expected_dim = int(query_arr.shape[0])
     query_norm = float(np.linalg.norm(query_arr)) if expected_dim > 0 else 0.0
@@ -543,7 +543,7 @@ def _score_rows_numpy(
                 "similarity": 0.0,
                 "embedding_id": r["id"],
             }
-            for r in eligible[:limit]
+            for r in sorted(eligible, key=lambda r: (r["object_id"], r["object_type"]))[:limit]
         ]
 
     expected_bytes = expected_dim * 4
@@ -557,27 +557,40 @@ def _score_rows_numpy(
 
     n_total = len(eligible)
     if blobs:
-        matrix = np.frombuffer(b"".join(blobs), dtype=np.float32).reshape(len(blobs), expected_dim)
-        query_unit = query_arr / np.float32(query_norm)
+        # Vectors are stored as float32; score in float64 so values match the
+        # pure-Python cosine and near-equal items keep the same order.
+        matrix = (
+            np.frombuffer(b"".join(blobs), dtype=np.float32)
+            .reshape(len(blobs), expected_dim)
+            .astype(np.float64)
+        )
+        query_unit = query_arr / query_norm
         dots = matrix @ query_unit
         norms = np.linalg.norm(matrix, axis=1)
-        matched_sims = np.zeros(len(blobs), dtype=np.float32)
+        matched_sims = np.zeros(len(blobs), dtype=np.float64)
         np.divide(dots, norms, out=matched_sims, where=norms >= 1e-9)
         if len(blobs) == n_total:
             sims = matched_sims
         else:
-            sims = np.zeros(n_total, dtype=np.float32)
+            sims = np.zeros(n_total, dtype=np.float64)
             sims[matched_indices] = matched_sims
     else:
-        sims = np.zeros(n_total, dtype=np.float32)
+        sims = np.zeros(n_total, dtype=np.float64)
 
+    # Identical texts (a capture, its resource, its first chunk) have identical
+    # vectors, so ties are common. Break them by object id so results do not
+    # depend on SQLite row order, and keep every item tied at the cutoff in play.
     k = min(limit, n_total)
     if k < n_total:
-        top_idx = np.argpartition(-sims, k - 1)[:k]
+        kth_largest = np.partition(sims, n_total - k)[n_total - k]
+        candidates = np.flatnonzero(sims >= kth_largest).tolist()
     else:
-        top_idx = np.arange(n_total)
+        candidates = range(n_total)
 
-    ordered = sorted(top_idx.tolist(), key=lambda i: (-float(sims[i]), i))
+    ordered = sorted(
+        candidates,
+        key=lambda i: (-float(sims[i]), eligible[i]["object_id"], eligible[i]["object_type"]),
+    )[:k]
     return [
         {
             "object_type": eligible[i]["object_type"],
@@ -659,7 +672,7 @@ def search_vector_by_vector(
                 sql += f" AND e.object_id NOT IN ({ph_ex})"
                 params.extend(exclude_set)
 
-            sql += " ORDER BY similarity DESC LIMIT ?;"
+            sql += " ORDER BY similarity DESC, e.object_id, e.object_type LIMIT ?;"
             params.append(limit)
 
             rows = conn.execute(sql, params).fetchall()
