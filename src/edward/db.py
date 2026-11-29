@@ -224,6 +224,18 @@ def execute_migration_statement(conn: sqlite3.Connection, statement: str) -> Non
             # Table does not exist in synthetic or partial schema
             return
 
+    create_index_match = re.match(
+        r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?[A-Za-z_]\w*\s+ON\s+([A-Za-z_]\w*)\s*\(",
+        statement.strip(),
+        flags=re.IGNORECASE,
+    )
+    if create_index_match:
+        table_name = create_index_match.group(1)
+        columns = {row["name"] for row in conn.execute(f'PRAGMA table_info("{table_name}");')}
+        if not columns:
+            # Table does not exist in synthetic or partial schema
+            return
+
     conn.execute(statement)
 
 
@@ -246,8 +258,10 @@ class Database:
         )
         conn.row_factory = sqlite3.Row
 
-        # Invariants: WAL mode, foreign keys, busy timeout
+        # Invariants: WAL mode, foreign keys, busy timeout, WAL-safe synchronous & page cache
         conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA cache_size = -16000;")
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA busy_timeout = 5000;")
 
