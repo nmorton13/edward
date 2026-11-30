@@ -2613,6 +2613,81 @@ def project_outline_command(
         out_console.print(f"{section['order']}. {section['heading']}")
 
 
+@project_app.command("export")
+def project_export_command(
+    project_id: str = typer.Argument(..., help="Project ID"),
+    export_format: str = typer.Option("markdown", "--format", help="Export format: markdown"),
+    out: Path | None = typer.Option(
+        None, "--out", help="New or empty directory to write into (default: ./<slug>-export)"
+    ),
+    include_candidates: bool = typer.Option(
+        False, "--include-candidates", help="Also export candidate (not yet accepted) evidence"
+    ),
+    skip_private: bool = typer.Option(
+        False, "--skip-private", help="Leave out Gmail and local-document evidence"
+    ),
+    max_bytes: int = typer.Option(
+        900_000, "--max-bytes", help="Largest file to write (notebook sources cap at 1 MB)"
+    ),
+    json_mode: bool = typer.Option(False, "--json", help="Output machine-readable JSON"),
+) -> None:
+    """Write a project as Markdown files ready to upload to a notebook tool. Local only."""
+    from edward.services.project_export import (
+        SUPPORTED_FORMATS,
+        ExportError,
+        export_project_markdown,
+    )
+
+    if export_format not in SUPPORTED_FORMATS:
+        handle_error(
+            f"Unsupported --format '{export_format}' (supported: {', '.join(SUPPORTED_FORMATS)})",
+            exit_code=2,
+            as_json=json_mode,
+        )
+    try:
+        db, _ = get_services()
+        with db.connection() as conn:
+            if out is None:
+                row = conn.execute(
+                    "SELECT slug FROM projects WHERE id = ? AND is_deleted = 0;", (project_id,)
+                ).fetchone()
+                out = Path.cwd() / f"{(row['slug'] if row and row['slug'] else project_id)}-export"
+            result = export_project_markdown(
+                conn,
+                project_id,
+                out,
+                include_candidates=include_candidates,
+                skip_private=skip_private,
+                max_bytes=max_bytes,
+            )
+    except (typer.Exit, SystemExit):
+        raise
+    except ExportError as e:
+        handle_error(str(e), exit_code=3, as_json=json_mode)
+    except (ProjectError, ValueError) as e:
+        handle_error(str(e), exit_code=1, as_json=json_mode)
+    except Exception as e:
+        handle_error(f"Project export failed: {e}", exit_code=3, as_json=json_mode)
+
+    if result["private_items_included"]:
+        err_console.print(
+            f"[yellow]Note: {len(result['private_items_included'])} exported item(s) come from Gmail "
+            "or local documents. Use --skip-private to leave them out before uploading anywhere.[/yellow]"
+        )
+    if result["items_exported"] == 0:
+        hint = "" if include_candidates else " Add --include-candidates to export candidates too."
+        err_console.print(
+            f"[yellow]No evidence matched; only the overview was written.{hint}[/yellow]"
+        )
+    if json_mode:
+        output_json_payload(result)
+    out_console.print(
+        f"[bold green]Exported {result['items_exported']} item(s)[/bold green] to {result['out_dir']}"
+    )
+    for f in result["files"]:
+        out_console.print(f"  {f['file']}  ({f['bytes'] / 1000:.0f} KB, {f['words']:,} words)")
+
+
 @project_app.command("delete")
 def project_delete_command(
     project_id: str = typer.Argument(..., help="Project ID to delete"),

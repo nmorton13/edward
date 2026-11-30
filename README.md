@@ -226,6 +226,9 @@ uv run edward project outline <PROJECT_ID> --propose --input outline.json --json
 
 # 6. Accept the outline
 uv run edward project outline <PROJECT_ID> --accept
+
+# 7. Export as Markdown files for a notebook tool (local only; upload them yourself)
+uv run edward project export <PROJECT_ID> --format markdown --include-candidates
 ```
 
 ### Finding Evidence You Already Saved (`project suggest`)
