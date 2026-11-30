@@ -323,6 +323,15 @@ Every membership is placed in a section, so nothing disappears silently. Unresol
 
 **Assigning evidence to claims is the agent's job**, via `--input` (or MCP `outline={...}`). That is where semantic judgment belongs, and it is the recommended path for real writing. The offline path is a floor that keeps everything reachable and honestly labelled. Do not read a good offline outline as evidence that the structure is right — only that the links are intact.
 
+
+#### Exporting a project for a notebook tool
+
+```bash
+edward project export <PROJECT_ID> --format markdown [--out DIR] [--include-candidates] [--skip-private] [--max-bytes 900000] --json
+```
+
+Writes a new or empty directory (exit `3` if it is not empty): `<slug>-00-overview.md` (brief, notes, gaps, latest outline, source index) plus `<slug>-NN-sources.md` files holding each item's full extracted text, packed under `--max-bytes` (default 900,000; notebook text sources such as Gemini Notebook cap at 1 MB). Accepted evidence only unless `--include-candidates`. The export is local and sends nothing over the network; items from Gmail or local documents are listed in `private_items_included`, and `--skip-private` leaves them out. Uploading the files is the user's decision.
+
 ---
 
 ## 3. Citation Guidelines for Synthesizing Agents
